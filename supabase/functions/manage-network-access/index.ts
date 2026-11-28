@@ -7,7 +7,7 @@ const allowedOrigins = (Deno.env.get('APP_ORIGINS') || '').split(',').map(value 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const roles = new Set(['owner', 'editor', 'viewer']);
 
-function jsonResponse(body, status, origin) {
+function jsonResponse(body: unknown, status: number, origin: string) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -20,7 +20,7 @@ function jsonResponse(body, status, origin) {
   });
 }
 
-async function findUserByEmail(admin, email) {
+async function findUserByEmail(admin: ReturnType<typeof createClient>, email: string) {
   for (let page = 1; page <= 20; page += 1) {
     const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 1000 });
     if (error) throw error;
