@@ -58,13 +58,11 @@ do update set role = excluded.role;
 3. Fuer Bearbeitungsrechte `viewer` durch `editor` ersetzen. `owner` kann Netzwerk und Mitglieder verwalten.
 4. Die Person oeffnet die Pages-URL und fordert den Magic Link an. Der Login legt keine neuen Konten an; die Auth-Einladung muss vorher erfolgt sein.
 
-Die Admin-Oberflaeche zum Einladen und Verwalten von Mitgliedern ruft `manage-network-access` auf. Vor Nutzung dieser UI muss die Edge Function mit dem Supabase CLI fuer das richtige Projekt deployed und getestet sein. Die Funktion verlangt `APP_ORIGINS` als kommaseparierte Allowlist der Seiten-Urspruenge, zum Beispiel die GitHub-Pages-Origin und den lokalen Entwicklungs-Origin. Die URL-Pfade gehoeren nicht in diese Liste.
+Die Admin-Oberflaeche zum Einladen und Verwalten von Mitgliedern ruft `manage-network-access` auf. Vor Nutzung dieser UI muss die Edge Function deployed und getestet sein. Der manuelle GitHub-Actions-Workflow `Deploy Supabase access function` setzt `APP_ORIGINS` auf die GitHub-Pages-Origin und die lokalen Entwicklungs-Origins und deployed die Funktion auf das konfigurierte Supabase-Projekt. Die URL-Pfade gehoeren nicht in diese Origin-Liste.
 
-```powershell
-supabase link --project-ref PROJECT_REF
-supabase secrets set "APP_ORIGINS=https://OWNER.github.io,http://127.0.0.1:8001"
-supabase functions deploy manage-network-access
-```
+Vor dem ersten Lauf unter GitHub **Settings > Secrets and variables > Actions** ein Repository-Secret `SUPABASE_ACCESS_TOKEN` anlegen. Den Token im Supabase-Dashboard unter den Account Access Tokens erstellen und direkt als Secret eintragen; niemals im Chat, in einer Datei oder als normalen Actions-Parameter hinterlegen. Danach in **Actions > Deploy Supabase access function > Run workflow** den Branch `main` auswaehlen und starten. Der Workflow versendet keine Einladungen.
+
+Die Supabase Edge-Function-Laufzeit stellt `SUPABASE_URL`, `SUPABASE_ANON_KEY` und `SUPABASE_SERVICE_ROLE_KEY` bereit. Der Service-Role Key wird nicht in GitHub gespeichert oder an den Browser ausgeliefert.
 
 Die initiale Person mit App-Admin-Rechten muss zuerst in Supabase **Authentication > Users** eingeladen werden. Danach im Supabase SQL Editor die Rolle freischalten:
 
