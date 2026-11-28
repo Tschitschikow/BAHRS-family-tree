@@ -15,6 +15,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+      - name: Verify deployment token is configured
+        run: test -n "$SUPABASE_ACCESS_TOKEN" || { echo "::error::Add the SUPABASE_ACCESS_TOKEN repository secret."; exit 1; }
       - name: Set up Supabase CLI
         uses: supabase/setup-cli@v3
         with:
@@ -23,6 +25,7 @@ jobs:
         run: >-
           supabase secrets set
           --project-ref bdzikvueinqkrkauzmfn
+          --yes
           "APP_ORIGINS=https://tschitschikow.github.io,http://127.0.0.1:8000,http://127.0.0.1:8001"
       - name: Deploy access-management function
-        run: supabase functions deploy manage-network-access --project-ref bdzikvueinqkrkauzmfn
+        run: supabase functions deploy manage-network-access --project-ref bdzikvueinqkrkauzmfn --yes
