@@ -66,6 +66,7 @@ let forceDragHandlers = null;
 let organicGraph = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
+let tableSort = { key: 'family_name', direction: 1 };
 const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
 let pendingExcelImport = null;
 const hidden = { types: new Set(), edgeTypes: new Set(), props: {} };
@@ -242,9 +243,13 @@ function expandParentChildVisualEdges(edges) {
 
 async function loadProject(pid) {
   if (organicGraph) organicGraph.graphData({ nodes: [], links: [] }).pauseAnimation();
+  $('#cy').hidden = false;
+  $('#organic-graph').hidden = true;
+  $('#person-table-view').hidden = true;
   const graph = await api('GET', `/api/projects/${pid}/graph`);
   project = graph.project;
   kind = KINDS[project.kind];
+  tableSort = { key: project.kind === 'family' ? 'family_name' : 'label', direction: 1 };
   hidden.types.clear(); hidden.edgeTypes.clear(); hidden.props = {};
   minNumeric = kind.numericFilter ? kind.numericFilter.min : 0;
   exitConnectMode();
@@ -405,6 +410,103 @@ function startOrganicLayout(fit = true) {
   organicGraph.d3ReheatSimulation();
 }
 
+function tableColumns() {
+  if (project.kind === 'family') return [
+    { key: 'family_name', label: 'Familienname' },
+    { key: 'given_name', label: 'Vorname' },
+    { key: 'sex', label: 'Geschlecht' },
+    { key: 'birth_date', label: 'Geboren' },
+    { key: 'death_date', label: 'Gestorben' },
+    { key: 'profession', label: 'Beruf' },
+    { key: 'birth_place', label: 'Geburtsort' },
+  ];
+  return [
+    { key: 'label', label: 'Name' },
+    { key: 'type', label: 'Typ' },
+    ...Object.keys(kind.propTemplate[kind.defaultNodeType] || {}).filter(key => key && key !== 'id').slice(0, 5)
+      .map(key => ({ key, label: key })),
+  ];
+}
+
+function tableValue(node, key) {
+  const data = node.data();
+  const props = data.props || {};
+  if (key === 'label') return data.displayName || data.label || '';
+  if (key === 'type') return data.type || '';
+  if (key === 'sex') return ({ m: 'Männlich', f: 'Weiblich', w: 'Weiblich' }[props.sex] || '');
+  if (key === 'birth_date' || key === 'death_date') {
+    const raw = props[key];
+    if (!raw) return '';
+    const match = String(raw).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return match ? `${match[3]}.${match[2]}.${match[1]}` : String(raw);
+  }
+  return props[key] == null ? '' : String(props[key]);
+}
+
+function nodeMatchesSearch(node, term) {
+  const value = term.toLocaleLowerCase('de-DE');
+  return node.data('label').toLocaleLowerCase('de-DE').includes(value)
+    || Object.values(node.data('props')).some(item => String(item ?? '').toLocaleLowerCase('de-DE').includes(value));
+}
+
+function renderPersonTable() {
+  const host = $('#person-table-view');
+  if (!host || !cy || !project) return;
+  const columns = tableColumns();
+  const searchTerm = $('#search').value.trim();
+  const visibleNodes = cy.nodes().not('.hidden').toArray();
+  const nodes = visibleNodes.filter(node => !searchTerm || nodeMatchesSearch(node, searchTerm));
+  const collator = new Intl.Collator('de', { numeric: true, sensitivity: 'base' });
+  nodes.sort((left, right) => {
+    const comparison = collator.compare(tableValue(left, tableSort.key), tableValue(right, tableSort.key));
+    return comparison * tableSort.direction || collator.compare(left.data('displayName') || left.data('label'), right.data('displayName') || right.data('label'));
+  });
+
+  const heading = el('div', { className: 'person-table-heading' },
+    el('div', {},
+      el('h2', {}, project.kind === 'family' ? 'Personen' : 'Elemente'),
+      el('p', { className: 'hint' }, `${nodes.length} von ${visibleNodes.length} ${project.kind === 'family' ? 'Personen' : 'Elemente'}`)));
+  const table = el('table', { className: 'person-table' });
+  const head = el('thead');
+  const headerRow = el('tr');
+  for (const column of columns) {
+    const active = tableSort.key === column.key;
+    const th = el('th', { scope: 'col', 'aria-sort': active ? (tableSort.direction === 1 ? 'ascending' : 'descending') : 'none' });
+    th.append(el('button', { type: 'button', className: 'person-table-sort', onclick: () => {
+      if (tableSort.key === column.key) tableSort.direction *= -1;
+      else tableSort = { key: column.key, direction: 1 };
+      renderPersonTable();
+    } }, column.label, active ? (tableSort.direction === 1 ? ' ↑' : ' ↓') : ''));
+    headerRow.append(th);
+  }
+  head.append(headerRow);
+  const body = el('tbody');
+  if (!nodes.length) {
+    body.append(el('tr', {}, el('td', { className: 'person-table-empty', colspan: String(columns.length) }, 'Keine passenden Einträge.')));
+  } else {
+    nodes.forEach(node => {
+      const row = el('tr', {
+        className: node.selected() ? 'selected' : '',
+        tabindex: '0',
+        onclick: () => selectTableNode(node),
+        onkeydown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectTableNode(node); } },
+      });
+      columns.forEach(column => row.append(el('td', {}, tableValue(node, column.key) || '—')));
+      body.append(row);
+    });
+  }
+  table.append(head, body);
+  host.replaceChildren(heading, el('div', { className: 'person-table-scroll' }, table));
+}
+
+function selectTableNode(node) {
+  cy.nodes().unselect();
+  node.select();
+  highlight(node);
+  showNodePanel(node);
+  renderPersonTable();
+}
+
 function startForceSimulation(elements, { fit = true } = {}) {
   if (!window.d3?.forceSimulation) return false;
   const nodeElements = elements.nodes();
@@ -553,20 +655,34 @@ function startForceSimulation(elements, { fit = true } = {}) {
 function runLayout({ fit = true } = {}) {
   stopForceSimulation();
   const name = $('#layout').value;
+  const isTable = name === 'table';
+  $('#btn-fit').hidden = isTable;
+  $('#btn-png').hidden = isTable;
+  $('#search').placeholder = isTable ? 'Tabelle filtern …' : 'Suchen … (Enter = hinzoomen)';
+  if (isTable) {
+    if (organicGraph) organicGraph.pauseAnimation();
+    $('#cy').hidden = true;
+    $('#organic-graph').hidden = true;
+    $('#person-table-view').hidden = false;
+    renderPersonTable();
+    return;
+  }
   if (name === 'organic') {
     if (!window.ForceGraph) {
       toast('Organische Ansicht konnte nicht geladen werden.', 5000);
-      $('#layout').value = 'fcose';
+      $('#layout').value = 'table';
       buildFilters();
       return runLayout({ fit });
     }
     $('#cy').hidden = true;
     $('#organic-graph').hidden = false;
+    $('#person-table-view').hidden = true;
     startOrganicLayout(fit);
     return;
   }
   if (organicGraph) organicGraph.pauseAnimation();
   $('#organic-graph').hidden = true;
+  $('#person-table-view').hidden = true;
   $('#cy').hidden = false;
   cy.resize();
   let eles = cy.elements().not('.hidden');
@@ -678,6 +794,7 @@ function applyFilters() {
     cy.edges().forEach(e => e.toggleClass('hidden', hidden.edgeTypes.has(e.data('type'))));
   });
   if ($('#layout').value === 'organic') startOrganicLayout(false);
+  else if ($('#layout').value === 'table') renderPersonTable();
 }
 
 // ---------- Hervorhebung & Suche ----------
@@ -693,14 +810,21 @@ function highlight(ele) {
 
 function search(term, zoom) {
   cy.nodes().removeClass('match');
-  const t = term.trim().toLowerCase();
-  if (!t) { highlight(null); return; }
-  const hits = cy.nodes().filter(n => n.data('label').toLowerCase().includes(t)
-    || Object.values(n.data('props')).some(v => String(v ?? '').toLowerCase().includes(t)));
+  const t = term.trim();
+  if (!t) {
+    highlight(null);
+    if ($('#layout').value === 'table') renderPersonTable();
+    return;
+  }
+  const hits = cy.nodes().filter(n => nodeMatchesSearch(n, t));
   cy.batch(() => {
     cy.elements().addClass('faded');
     hits.removeClass('faded').addClass('match');
   });
+  if ($('#layout').value === 'table') {
+    renderPersonTable();
+    return;
+  }
   if (zoom && hits.length && $('#layout').value === 'organic') {
     const ids = new Set(hits.map(node => node.id()));
     if (hits.length === 1) {
@@ -890,7 +1014,10 @@ function showNodePanel(node, mode = 'view') {
   node.connectedEdges().forEach(e => {
     const other = e.source().same(node) ? e.target() : e.source();
     const direction = e.source().same(node) ? '→' : '←';
-    neighbors.append(el('li', { onclick: () => { other.select(); highlight(other); showNodePanel(other); } },
+    neighbors.append(el('li', { onclick: () => {
+      if ($('#layout').value === 'table') selectTableNode(other);
+      else { other.select(); highlight(other); showNodePanel(other); }
+    } },
       `${direction} ${e.data('type')}: ${other.data('label')}`));
   });
 
@@ -910,7 +1037,7 @@ function showNodePanel(node, mode = 'view') {
       readOnlyProperties(d.props, ['display_name']),
       el('div', { className: 'mode-actions' },
         el('button', { className: 'primary', onclick: () => showNodePanel(node, 'edit') }, 'Ändern'),
-        el('button', { onclick: () => startConnect(node) }, 'Beziehung hinzufügen'),
+        el('button', { onclick: () => startConnectFromPanel(node) }, 'Beziehung hinzufügen'),
         el('button', { className: 'danger', onclick: deleteNode }, 'Löschen')),
       el('h3', {}, `Beziehungen (${node.degree()})`), neighbors,
     );
@@ -1037,6 +1164,15 @@ function startConnect(source = null) {
   $('#btn-connect')?.classList.add('active');
   if (source) { connectSource = source; source.addClass('connect-source'); toast('Zielknoten anklicken', 0); }
   else toast('Quellknoten anklicken', 0);
+}
+
+function startConnectFromPanel(source) {
+  if ($('#layout').value === 'table') {
+    $('#layout').value = 'organic';
+    buildFilters();
+    runLayout({ fit: false });
+  }
+  startConnect(source);
 }
 
 function exitConnectMode() {

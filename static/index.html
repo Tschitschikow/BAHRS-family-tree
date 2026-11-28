@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Familienstammbaum</title>
-  <link rel="stylesheet" href="./static/style.css?v=20261127-organic-1">
+  <link rel="stylesheet" href="./static/style.css?v=20261128-organic-table-1">
   <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
   <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
   <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
@@ -41,10 +41,8 @@
     <span id="demo-label" class="demo-mode-label" hidden>Beispielmodus · Änderungen nur temporär</span>
     <label class="toolbar-field"><span>Familie</span><select id="project" title="Familie"></select></label>
     <label class="toolbar-field"><span>Ansicht</span><select id="layout" title="Ansicht">
-      <option value="fcose">Kräfte</option>
-      <option value="organic">Organisch (Experiment)</option>
-      <option value="dagre">Hierarchie</option>
-      <option value="circle">Kreis</option>
+      <option value="organic" selected>Organisch</option>
+      <option value="table">Tabellarisch</option>
     </select></label>
     <input id="search" type="search" placeholder="Suchen … (Enter = hinzoomen)">
     <span class="spacer"></span>
@@ -58,7 +56,11 @@
   </header>
   <main id="app-main" hidden>
     <aside id="filters"></aside>
-    <div id="graph-stage"><div id="cy"></div><div id="organic-graph" hidden></div></div>
+    <div id="graph-stage">
+      <div id="cy"></div>
+      <div id="organic-graph" hidden></div>
+      <section id="person-table-view" hidden aria-label="Personen in Tabellenansicht"></section>
+    </div>
     <aside id="panel"></aside>
   </main>
   <dialog id="access-dialog" class="access-dialog">
@@ -122,6 +124,6 @@
     <button id="btn-confirm-import" type="button" class="primary" disabled>Importieren</button>
   </dialog>
   <div id="status"></div>
-  <script src="./static/app.js?v=20261127-organic-1"></script>
+  <script src="./static/app.js?v=20261128-organic-table-1"></script>
 </body>
 </html>
