@@ -1,0 +1,4 @@
+project_id = "netzwerk-viz"
+
+[functions.manage-network-access]
+verify_jwt = true

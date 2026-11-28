@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Familienstammbaum</title>
+  <link rel="stylesheet" href="./static/style.css?v=20261127-organic-1">
+  <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+  <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
+  <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+  <script src="https://unpkg.com/layout-base@2.0.1/layout-base.js"></script>
+  <script src="https://unpkg.com/cose-base@2.2.0/cose-base.js"></script>
+  <script src="https://unpkg.com/cytoscape-fcose@2.2.0/cytoscape-fcose.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/force-graph@1.49.5/dist/force-graph.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cytoscape-node-html-label@1.2.2/dist/cytoscape-node-html-label.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.min.js"></script>
+  <script src="./static/supabase-config.js"></script>
+  <script src="./static/data.js?v=20261127-force-final"></script>
+</head>
+<body>
+  <section id="auth-screen" class="auth-screen">
+    <div class="auth-box">
+      <strong class="brand">Familienstammbaum</strong>
+      <div id="setup-message" hidden>
+        <h1>Supabase noch nicht verbunden</h1>
+        <p>Tragen Sie Project URL und den öffentlichen Publishable/anon Key in <code>supabase-config.js</code> ein.</p>
+      </div>
+      <form id="login-form">
+        <h1>Anmelden</h1>
+        <p>Sie benötigen eine Einladung für ein Netzwerk. Der Anmeldelink wird per E-Mail zugestellt.</p>
+        <label class="field"><span>E-Mail-Adresse</span><input id="login-email" type="email" autocomplete="email" required></label>
+        <button class="primary" type="submit">Anmeldelink senden</button>
+        <p id="auth-message" class="hint" aria-live="polite"></p>
+      </form>
+    </div>
+  </section>
+  <header id="app-header" hidden>
+    <strong class="brand">Familienstammbaum</strong>
+    <span id="demo-label" class="demo-mode-label" hidden>Beispielmodus · Änderungen nur temporär</span>
+    <label class="toolbar-field"><span>Familie</span><select id="project" title="Familie"></select></label>
+    <label class="toolbar-field"><span>Ansicht</span><select id="layout" title="Ansicht">
+      <option value="fcose">Kräfte</option>
+      <option value="organic">Organisch (Experiment)</option>
+      <option value="dagre">Hierarchie</option>
+      <option value="circle">Kreis</option>
+    </select></label>
+    <input id="search" type="search" placeholder="Suchen … (Enter = hinzoomen)">
+    <span class="spacer"></span>
+    <button id="btn-fit" title="Alles anzeigen">Einpassen</button>
+    <button id="btn-png">PNG</button>
+    <button id="btn-json">JSON</button>
+    <button id="btn-excel">Excel Import/Export</button>
+    <button id="btn-admin" hidden>Admin</button>
+    <span id="signed-in-user" class="hint"></span>
+    <button id="btn-logout">Abmelden</button>
+  </header>
+  <main id="app-main" hidden>
+    <aside id="filters"></aside>
+    <div id="graph-stage"><div id="cy"></div><div id="organic-graph" hidden></div></div>
+    <aside id="panel"></aside>
+  </main>
+  <dialog id="access-dialog" class="access-dialog">
+    <div class="dialog-heading">
+      <h2>Admin</h2>
+      <button id="btn-close-access" type="button" aria-label="Schließen">Schließen</button>
+    </div>
+    <button id="btn-create-network" type="button" hidden>Familienstammbaum hinzufügen</button>
+    <label class="field"><span>Netzwerk</span><select id="access-network"></select></label>
+    <form id="access-form" class="invite-form">
+      <label class="field"><span>E-Mail-Adresse</span><input id="access-email" type="email" autocomplete="off" required></label>
+      <label class="field"><span>Rolle</span>
+        <select id="access-role">
+          <option value="viewer">Lesen</option>
+          <option value="editor">Bearbeiten</option>
+          <option value="owner">Verwalten</option>
+        </select>
+      </label>
+      <button class="primary" type="submit">Einladen / Zugriff erteilen</button>
+    </form>
+    <p id="access-message" class="hint" aria-live="polite"></p>
+    <h3>Mitglieder</h3>
+    <div id="access-members"></div>
+    <hr>
+    <h3>Definierte Beziehungstypen</h3>
+    <div id="relation-type-list"></div>
+    <form id="relation-type-form" class="invite-form">
+      <label class="field"><span>Neuer Beziehungstyp</span><input id="relation-type-name" maxlength="80" required></label>
+      <label class="field"><span>Kategorie</span>
+        <select id="relation-type-category">
+          <option value="parent_child">Elternteil → Kind</option>
+          <option value="current_marriage">Aktuelle Ehe</option>
+          <option value="former_marriage">Ehemalige Ehe</option>
+          <option value="other">Sonstige</option>
+        </select>
+      </label>
+      <label class="field-check"><input id="relation-type-directed" type="checkbox" checked>Gerichtet</label>
+      <button class="primary" type="submit">Beziehungstyp hinzufügen</button>
+    </form>
+  </dialog>
+  <dialog id="relation-dialog" class="access-dialog relation-dialog">
+    <div class="dialog-heading">
+      <h2>Beziehung hinzufügen</h2>
+      <button id="btn-cancel-relation" type="button" aria-label="Abbrechen">Abbrechen</button>
+    </div>
+    <p id="relation-endpoints" class="hint"></p>
+    <label class="field"><span>Beziehungstyp</span><select id="relation-type-select"></select></label>
+    <p id="relation-message" class="hint" aria-live="polite"></p>
+    <button id="btn-confirm-relation" class="primary" type="button">Beziehung hinzufügen</button>
+  </dialog>
+  <dialog id="excel-dialog" class="access-dialog">
+    <div class="dialog-heading">
+      <h2>Excel Import/Export</h2>
+      <button id="btn-close-excel" type="button" aria-label="Schließen">Schließen</button>
+    </div>
+    <p class="hint">Import erwartet die Arbeitsblätter <code>persons</code> und <code>relationships</code>. Verwendet werden alle Personenspalten sowie nur A–D der Beziehungen.</p>
+    <button id="btn-excel-export" type="button">Excel exportieren</button>
+    <label class="field"><span>Excel-Datei zum Importieren</span><input id="excel-file" type="file" accept=".xlsx,.xls"></label>
+    <button id="btn-preview-import" type="button" disabled>Import prüfen</button>
+    <p id="excel-message" class="hint" aria-live="polite"></p>
+    <button id="btn-confirm-import" type="button" class="primary" disabled>Importieren</button>
+  </dialog>
+  <div id="status"></div>
+  <script src="./static/app.js?v=20261127-organic-1"></script>
+</body>
+</html>

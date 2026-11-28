@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.db
+*.xls
+*.xlsx
+*.csv
+.env
+.env.*
+supabase/.temp/
+supabase/imports/
+static/family-import.sql
+static/family-import.txt

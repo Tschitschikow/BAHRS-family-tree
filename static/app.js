@@ -1,0 +1,1794 @@
+'use strict';
+
+// ---------- Konfiguration je Anwendungsfall ----------
+const ATTITUDE_COLORS = { 'unterstützend': '#2e9e5b', 'neutral': '#e0a800', 'kritisch': '#d64545' };
+const GENDER_COLORS = { m: '#b8d9ef', f: '#f4c4d2', w: '#f4c4d2' };
+const PALETTE = ['#5b8def', '#e07b39', '#a05bd5', '#17a2b8', '#8d6e63', '#2e9e5b', '#d64545'];
+
+const KINDS = {
+  family: {
+    layout: 'dagre',
+    layoutExcludeEdges: 'edge[category = "current_marriage"], edge[category = "former_marriage"]',
+    defaultNodeType: 'Person',
+    defaultEdgeType: 'ist Elternteil von',
+    undirected: ['ist verheiratet mit', 'ist geschieden von'],
+    edgeColors: {
+      'ist Elternteil von': '#7d879c', 'ist Kind von': '#4f9d91',
+      'ist verheiratet mit': '#e05a7e', 'ist geschieden von': '#9a7180',
+    },
+    propTemplate: { Person: {
+      id: '', display_name: '', family_name: '', given_name: '', sex: '', maiden_name: '',
+      birth_date: '', death_date: '', profession: '', birth_place: '', death_place: '',
+      birth_date_estimated: false, death_date_estimated: false,
+    } },
+    filterProps: ['sex'],
+    color: n => GENDER_COLORS[n.props.sex || n.props.geschlecht] || '#999',
+    size: () => 190,
+    width: () => 190,
+    height: () => 112,
+    shape: () => 'round-rectangle',
+    sublabel: n => {
+      const isEstimated = value => value === true || value === 1 || value === '1';
+      const birth = n.props.birth_date || n.props.geboren;
+      const death = n.props.death_date || n.props.gestorben;
+      const birthText = birth ? `${birth}${isEstimated(n.props.birth_date_estimated) ? ' (geschätzt)' : ''}` : '';
+      const deathText = death ? `${death}${isEstimated(n.props.death_date_estimated) ? ' (geschätzt)' : ''}` : '';
+      return [birthText, deathText].filter(Boolean).join(' – ');
+    },
+    legend: [['männlich', GENDER_COLORS.m], ['weiblich', GENDER_COLORS.f]],
+  },
+  stakeholder: {
+    layout: 'fcose',
+    defaultNodeType: 'Person',
+    defaultEdgeType: 'beeinflusst',
+    undirected: ['arbeitet mit', 'Konflikt'],
+    edgeColors: { 'gehört zu': '#4a5168', 'Konflikt': '#ff5c5c', 'beeinflusst': '#ffb74d', 'berichtet an': '#5b8def', 'arbeitet mit': '#4caf50' },
+    propTemplate: {
+      Person: { rolle: '', organisation: '', einfluss: 3, interesse: 3, haltung: 'neutral' },
+      Organisation: { kategorie: 'intern' },
+    },
+    filterProps: ['haltung'],
+    numericFilter: { prop: 'einfluss', label: 'Mindest-Einfluss', min: 1, max: 5 },
+    color: n => n.type === 'Organisation' ? '#56607a' : (ATTITUDE_COLORS[n.props.haltung] || '#888'),
+    size: n => n.type === 'Organisation' ? 70 : 24 + 9 * (Number(n.props.einfluss) || 1),
+    shape: n => n.type === 'Organisation' ? 'round-rectangle' : 'ellipse',
+    sublabel: n => n.props.rolle || '',
+    legend: [...Object.entries(ATTITUDE_COLORS), ['Organisation', '#56607a']],
+  },
+};
+
+// ---------- Zustand ----------
+let cy, project, kind;
+let connectSource = null, connectMode = false, connectTarget = null;
+let forceSimulation = null;
+let forceNodesById = new Map();
+let forceDragHandlers = null;
+let organicGraph = null;
+let organicNeedsFit = false;
+let organicInteracted = false;
+const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
+let pendingExcelImport = null;
+const hidden = { types: new Set(), edgeTypes: new Set(), props: {} };
+let minNumeric = 0;
+const $ = sel => document.querySelector(sel);
+
+async function api(method, url, body) {
+  return window.networkApi(method, url, body);
+}
+
+function toast(msg, ms = 2200) {
+  const el = $('#status');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast.t);
+  if (ms) toast.t = setTimeout(() => el.classList.remove('show'), ms);
+}
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'className') e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) e.append(c);
+  return e;
+}
+
+function escapeHtml(value) {
+  const container = document.createElement('span');
+  container.textContent = String(value ?? '');
+  return container.innerHTML;
+}
+
+// ---------- Elemente ----------
+function edgeColor(type) {
+  if (kind.edgeColors[type]) return kind.edgeColors[type];
+  const known = Object.keys(kind.edgeColors).length;
+  kind.edgeColors[type] = PALETTE[known % PALETTE.length];
+  return kind.edgeColors[type];
+}
+
+function nodeData(n) {
+  const sub = kind.sublabel(n);
+  const width = kind.width ? kind.width(n) : kind.size(n);
+  const height = kind.height ? kind.height(n) : kind.size(n);
+  const familyName = String(n.props.family_name || '').trim().toLocaleUpperCase('de-DE');
+  const givenName = String(n.props.given_name || '').trim();
+  const maidenName = String(n.props.maiden_name || '').trim().toLocaleUpperCase('de-DE');
+  const displayName = project.kind === 'family'
+    ? `${familyName}${givenName ? ` ${givenName}` : ''}${n.props.sex === 'f' && maidenName ? `, geb. ${maidenName}` : ''}`.trim() || n.label
+    : n.label;
+  const displayDetails = [];
+  const formatDate = value => {
+    const match = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return match ? `${match[3]}.${match[2]}.${match[1]}` : String(value || '');
+  };
+  if (project.kind === 'family') {
+    if (n.props.birth_date) displayDetails.push(`* ${formatDate(n.props.birth_date)}${n.props.birth_place ? ` in ${n.props.birth_place}` : ''}${n.props.birth_date_estimated ? ' (geschätzt)' : ''}`);
+    if (n.props.death_date) displayDetails.push(`† ${formatDate(n.props.death_date)}${n.props.death_place ? ` in ${n.props.death_place}` : ''}${n.props.death_date_estimated ? ' (geschätzt)' : ''}`);
+  }
+  return {
+    id: 'n' + n.id, dbId: n.id, label: n.label, type: n.type, props: n.props,
+    display: project.kind === 'family'
+      ? [displayName, '', ...displayDetails].join('\n')
+      : (sub ? `${n.label}\n${sub}` : n.label),
+    displayName,
+    displayDetails,
+    color: kind.color(n), size: Math.max(width, height), width, height, shape: kind.shape(n),
+    networkKind: project.kind,
+    deceased: n.props.death_date || n.props.gestorben ? 'yes' : 'no',
+  };
+}
+
+function edgeData(e) {
+  const relationType = project.relationTypes?.find(item => item.name === e.type);
+  const category = relationType?.category || (kind.undirected.includes(e.type) ? 'partner' : 'parent_child');
+  const directed = relationType ? relationType.directed : !kind.undirected.includes(e.type);
+  const isParentPair = e.type === 'ist Kind von' || e.type === 'ist Elternteil von';
+  return {
+    id: 'e' + e.id, dbId: e.id, source: 'n' + e.source, target: 'n' + e.target,
+    type: e.type, props: e.props, category, virtual: Boolean(e.virtual),
+    color: edgeColor(e.type),
+    arrow: directed ? 'triangle' : 'none',
+    lineStyle: directed ? 'solid' : 'dashed',
+    curveDistance: isParentPair ? 30 : 0,
+    curveWeight: 0.5,
+    width: e.type === 'gehört zu' ? 1 : 1.35,
+  };
+}
+
+const STYLE = [
+  { selector: 'node', style: {
+    'background-color': 'data(color)', width: 'data(width)', height: 'data(height)', shape: 'data(shape)',
+    label: 'data(display)', 'text-wrap': 'wrap', 'text-valign': 'bottom', 'text-margin-y': 6,
+    'font-size': 11, color: '#e8ecf3', 'text-outline-color': '#141821', 'text-outline-width': 2,
+    'border-width': 2, 'border-color': '#ffffff', 'border-opacity': 0.5,
+    'transition-property': 'opacity, background-color, width, height, border-width', 'transition-duration': '300ms',
+  } },
+  { selector: 'node[networkKind = "family"]', style: {
+    label: 'data(display)', 'text-valign': 'center', 'text-halign': 'center',
+    'text-margin-y': 0, 'text-wrap': 'wrap', 'text-max-width': '170px',
+    'font-size': 20, 'min-zoomed-font-size': 4, color: '#303744', 'text-outline-width': 0,
+  } },
+  { selector: 'node[networkKind = "family"][deceased = "yes"]', style: {
+    'border-width': 3, 'border-color': '#252932', 'border-opacity': 1,
+  } },
+  { selector: 'node[shape = "round-rectangle"]', style: { 'font-weight': 'bold', 'font-size': 14 } },
+  { selector: 'node[networkKind = "family"]', style: { 'font-weight': '600', 'font-size': 20, 'min-zoomed-font-size': 4, 'text-max-width': '170px' } },
+  { selector: 'edge', style: {
+    width: 'data(width)', 'line-color': 'data(color)', 'target-arrow-color': 'data(color)',
+    'target-arrow-shape': 'data(arrow)', 'line-style': 'data(lineStyle)', 'curve-style': 'unbundled-bezier',
+    'control-point-distances': 'data(curveDistance)', 'control-point-weights': 'data(curveWeight)',
+    opacity: 0.75, 'arrow-scale': 1.1, 'transition-property': 'opacity', 'transition-duration': '300ms',
+  } },
+  { selector: 'edge.showlabel, edge:selected', style: {
+    label: 'data(type)', 'font-size': 10, color: '#cfd6e4', 'text-rotation': 'autorotate',
+    'text-background-color': '#141821', 'text-background-opacity': 0.85, 'text-background-padding': 2, opacity: 1,
+  } },
+  { selector: ':selected', style: { 'border-color': '#ffd54f', 'border-width': 4, 'border-opacity': 1, 'line-color': '#ffd54f', 'target-arrow-color': '#ffd54f' } },
+  { selector: '.faded', style: { opacity: 0.1 } },
+  { selector: '.match', style: { 'border-color': '#ffd54f', 'border-width': 5, 'border-opacity': 1 } },
+  { selector: '.connect-source', style: { 'border-color': '#00e5ff', 'border-width': 6, 'border-opacity': 1 } },
+  { selector: '.hidden', style: { display: 'none' } },
+];
+
+// ---------- Laden ----------
+async function loadProjects() {
+  const projects = await api('GET', '/api/projects');
+  const sel = $('#project');
+  sel.replaceChildren(...projects.map(p => el('option', { value: p.id }, p.name)));
+  const controls = ['project', 'layout', 'search', 'btn-fit', 'btn-png', 'btn-json', 'btn-excel'];
+  controls.forEach(id => { $(`#${id}`).disabled = projects.length === 0; });
+  if (!projects.length) {
+    if (cy) { cy.destroy(); cy = null; }
+    $('#filters').replaceChildren();
+    $('#panel').replaceChildren(el('h2', {}, 'Noch kein Netzwerk freigegeben'),
+      el('p', { className: 'hint' }, 'Bitten Sie den Administrator, Ihre E-Mail-Adresse zu einem Netzwerk hinzuzufügen.'));
+    $('#cy').replaceChildren();
+    return;
+  }
+  sel.onchange = () => loadProject(sel.value);
+  await loadProject(projects[0].id);
+}
+
+function expandParentChildVisualEdges(edges) {
+  const result = [];
+  const known = new Set(edges.map(edge => `${edge.type}|${edge.source}|${edge.target}`));
+  for (const edge of edges) {
+    result.push(edge);
+    let reverseType;
+    if (edge.type === 'ist Elternteil von') reverseType = 'ist Kind von';
+    else if (edge.type === 'ist Kind von') reverseType = 'ist Elternteil von';
+    else continue;
+
+    const source = edge.target;
+    const target = edge.source;
+    const key = `${reverseType}|${source}|${target}`;
+    if (known.has(key)) continue;
+    known.add(key);
+    result.push({
+      ...edge,
+      id: `derived-${edge.id}-${reverseType === 'ist Kind von' ? 'child' : 'parent'}`,
+      source,
+      target,
+      type: reverseType,
+      virtual: true,
+      derivedFrom: edge.id,
+    });
+  }
+  return result;
+}
+
+async function loadProject(pid) {
+  if (organicGraph) organicGraph.graphData({ nodes: [], links: [] }).pauseAnimation();
+  const graph = await api('GET', `/api/projects/${pid}/graph`);
+  project = graph.project;
+  kind = KINDS[project.kind];
+  hidden.types.clear(); hidden.edgeTypes.clear(); hidden.props = {};
+  minNumeric = kind.numericFilter ? kind.numericFilter.min : 0;
+  exitConnectMode();
+
+  if (cy) cy.destroy();
+  const graphWidth = $('#cy').clientWidth;
+  const graphHeight = $('#cy').clientHeight;
+  const columns = Math.ceil(Math.sqrt(graph.nodes.length));
+  const rows = Math.ceil(graph.nodes.length / columns);
+  const startPositions = graph.nodes.map((node, index) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    return {
+      x: graphWidth / 2 + (column - (columns - 1) / 2) * 500,
+      y: graphHeight / 2 + (row - (rows - 1) / 2) * 450,
+    };
+  });
+  cy = cytoscape({
+    container: $('#cy'),
+    elements: [
+      ...graph.nodes.map((n, index) => ({
+        group: 'nodes', data: nodeData(n),
+        ...(project.kind === 'family' ? { position: startPositions[index] } : {}),
+      })),
+      ...expandParentChildVisualEdges(graph.edges).map(e => ({ group: 'edges', data: edgeData(e) })),
+    ],
+    style: STYLE,
+    minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12,
+  });
+  if (project.kind === 'family' && typeof cy.nodeHtmlLabel === 'function') {
+    try {
+      cy.nodeHtmlLabel([{
+        query: 'node[networkKind = "family"]',
+        halign: 'center', valign: 'center', halignBox: 'center', valignBox: 'center',
+        cssClass: 'family-node-html-label',
+        tpl: data => `<div class="person-node-html"><strong class="person-node-title">${escapeHtml(data.displayName)}</strong>${data.displayDetails.map(fact => `<div class="person-node-fact">${escapeHtml(fact)}</div>`).join('')}</div>`,
+      }]);
+      cy.style().selector('node[networkKind = "family"]').style({ label: '' }).update();
+    } catch (error) {
+      console.warn('HTML node labels unavailable; using canvas labels.', error);
+    }
+  }
+  bindEvents();
+  buildFilters();
+  showEmptyPanel();
+  runLayout();
+}
+
+// ---------- Layout ----------
+function stopForceSimulation() {
+  if (forceSimulation) forceSimulation.stop();
+  forceSimulation = null;
+  forceNodesById.clear();
+  if (cy && forceDragHandlers) {
+    cy.off('grab', 'node', forceDragHandlers.grab);
+    cy.off('drag', 'node', forceDragHandlers.drag);
+    cy.off('free', 'node', forceDragHandlers.free);
+  }
+  forceDragHandlers = null;
+}
+
+function startOrganicLayout(fit = true) {
+  if (!organicGraph) {
+    organicGraph = ForceGraph()($('#organic-graph'))
+      .backgroundColor('#141821')
+      .nodeLabel(node => escapeHtml(node.element.data('displayName')))
+      .nodeCanvasObject((node, context, scale) => {
+        const data = node.element.data();
+        const faded = node.element.hasClass('faded');
+        const selected = node.element.selected() || node.element.hasClass('match') || node.element.hasClass('connect-source');
+        context.globalAlpha = faded ? 0.15 : 1;
+        context.beginPath();
+        context.arc(node.x, node.y, 8, 0, 2 * Math.PI);
+        context.fillStyle = data.color;
+        context.fill();
+        context.strokeStyle = selected ? '#ffd54f' : data.deceased === 'yes' ? '#303744' : '#f2f4f6';
+        context.lineWidth = selected ? 2.5 : 1.5;
+        context.stroke();
+        if (scale > 0.85 || (organicGraph.graphData().nodes.length <= 40 && scale > 0.4)) {
+          const fontSize = Math.max(10, Math.min(15, 12 / scale));
+          context.font = `600 ${fontSize}px "Segoe UI", sans-serif`;
+          context.textAlign = 'center';
+          context.textBaseline = 'top';
+          context.lineWidth = 3 / scale;
+          context.strokeStyle = '#141821';
+          context.strokeText(data.displayName, node.x, node.y + 11);
+          context.fillStyle = '#f2f4f6';
+          context.fillText(data.displayName, node.x, node.y + 11);
+          if (scale > 2 && data.displayDetails.length) {
+            context.font = `${fontSize * 0.8}px "Segoe UI", sans-serif`;
+            data.displayDetails.forEach((detail, index) => {
+              const labelY = node.y + 13 + fontSize * (index + 1);
+              context.strokeText(detail, node.x, labelY);
+              context.fillStyle = '#bec8cf';
+              context.fillText(detail, node.x, labelY);
+            });
+          }
+        }
+        context.globalAlpha = 1;
+      })
+      .nodePointerAreaPaint((node, color, context) => {
+        context.fillStyle = color;
+        context.beginPath();
+        context.arc(node.x, node.y, 11, 0, 2 * Math.PI);
+        context.fill();
+      })
+      .linkColor(link => link.element.hasClass('faded') ? '#47505c44' : link.element.data('color'))
+      .linkWidth(link => link.element.hasClass('showlabel') ? 1.6 : 0.8)
+      .linkLineDash(link => link.element.data('lineStyle') === 'dashed' ? [4, 3] : null)
+      .linkCurvature(link => link.element.data('curveDistance') ? 0.12 : 0)
+      .linkDirectionalArrowLength(link => link.element.data('arrow') === 'triangle' ? 5 : 0)
+      .linkDirectionalArrowRelPos(0.83)
+      .onNodeClick(node => { organicInteracted = true; node.element.emit('tap'); })
+      .onLinkClick(link => { organicInteracted = true; link.element.emit('tap'); })
+      .onBackgroundClick(() => { organicInteracted = true; cy.emit('tap'); })
+      .onNodeDrag(() => { organicInteracted = true; })
+      .onNodeDragEnd(node => { node.fx = null; node.fy = null; })
+      .cooldownTicks(220)
+      .onEngineStop(() => {
+        if (organicNeedsFit && !organicInteracted && organicGraph.graphData().nodes.length) {
+          organicGraph.zoomToFit(600, 60);
+        }
+        organicNeedsFit = false;
+      });
+    $('#organic-graph').addEventListener('pointerdown', () => { organicInteracted = true; });
+    $('#organic-graph').addEventListener('wheel', () => { organicInteracted = true; }, { passive: true });
+    new ResizeObserver(entries => {
+      const { width, height } = entries[0].contentRect;
+      if (width && height && organicGraph) organicGraph.width(width).height(height);
+    }).observe($('#graph-stage'));
+  }
+
+  const stage = $('#graph-stage');
+  organicGraph.width(stage.clientWidth).height(stage.clientHeight).resumeAnimation();
+  const oldNodes = new Map(organicGraph.graphData().nodes.map(node => [node.id, node]));
+  const nodes = cy.nodes().not('.hidden').map(element => {
+    const old = oldNodes.get(element.id());
+    return { id: element.id(), element, ...(old ? { x: old.x, y: old.y, vx: old.vx, vy: old.vy } : {}) };
+  });
+  const visibleIds = new Set(nodes.map(node => node.id));
+  const links = cy.edges().not('.hidden').filter(edge => visibleIds.has(edge.source().id()) && visibleIds.has(edge.target().id()))
+    .map(element => ({ source: element.source().id(), target: element.target().id(), element }));
+  const physicalEdges = new Set();
+  links.forEach(link => {
+    const key = link.element.data('category') === 'parent_child'
+      ? `parent_child:${[link.source, link.target].sort().join('|')}`
+      : String(link.element.data('dbId'));
+    link.physical = !physicalEdges.has(key);
+    physicalEdges.add(key);
+  });
+  organicNeedsFit = fit;
+  organicInteracted = false;
+  organicGraph.graphData({ nodes, links });
+  organicGraph.d3Force('charge').strength(-180);
+  organicGraph.d3Force('link').distance(link => ['current_marriage', 'former_marriage'].includes(link.element.data('category')) ? 55 : 95)
+    .strength(link => link.physical ? 0.45 : 0);
+  organicGraph.d3Force('collide', window.d3.forceCollide(28).strength(0.9).iterations(2));
+  organicGraph.d3ReheatSimulation();
+}
+
+function startForceSimulation(elements, { fit = true } = {}) {
+  if (!window.d3?.forceSimulation) return false;
+  const nodeElements = elements.nodes();
+  if (!nodeElements.length) return true;
+
+  const extent = cy.extent();
+  const centerX = (extent.x1 + extent.x2) / 2;
+  const centerY = (extent.y1 + extent.y2) / 2;
+  const nodes = nodeElements.map((element, index) => {
+    const position = element.position();
+    return {
+      id: element.id(),
+      element,
+      index,
+      radius: Math.hypot(
+        (Number(element.data('width')) || Number(element.data('size')) || 46) / 2,
+        (Number(element.data('height')) || Number(element.data('size')) || 46) / 2,
+      ),
+      x: position.x,
+      y: position.y,
+    };
+  });
+  const parentsByChild = new Map(nodes.map(node => [node.id, new Set()]));
+  const childrenByParent = new Map(nodes.map(node => [node.id, new Set()]));
+  elements.edges().filter(edge => !edge.data('virtual')).forEach(edge => {
+    let parentId, childId;
+    if (edge.data('type') === 'ist Elternteil von') {
+      parentId = edge.source().id();
+      childId = edge.target().id();
+    } else if (edge.data('type') === 'ist Kind von') {
+      parentId = edge.target().id();
+      childId = edge.source().id();
+    }
+    if (!parentId || !parentsByChild.has(childId) || !childrenByParent.has(parentId)) return;
+    parentsByChild.get(childId).add(parentId);
+    childrenByParent.get(parentId).add(childId);
+  });
+  const pendingParents = new Map([...parentsByChild].map(([id, parents]) => [id, parents.size]));
+  const generationById = new Map();
+  const queue = nodes.filter(node => pendingParents.get(node.id) === 0).map(node => node.id);
+  queue.forEach(id => generationById.set(id, 0));
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const parentId = queue[cursor];
+    for (const childId of childrenByParent.get(parentId)) {
+      generationById.set(childId, Math.max(generationById.get(childId) || 0, generationById.get(parentId) + 1));
+      pendingParents.set(childId, pendingParents.get(childId) - 1);
+      if (pendingParents.get(childId) === 0) queue.push(childId);
+    }
+  }
+  nodes.forEach(node => { node.generation = generationById.get(node.id) ?? 0; });
+  const maxGeneration = Math.max(...nodes.map(node => node.generation));
+  if (fit) {
+    const columns = Math.ceil(Math.sqrt(nodes.length));
+    const rows = Math.ceil(nodes.length / columns);
+    nodes.forEach(node => {
+      const column = node.index % columns;
+      const row = Math.floor(node.index / columns);
+      node.x = centerX + (column - (columns - 1) / 2) * 500;
+      node.y = centerY + (row - (rows - 1) / 2) * 450;
+    });
+    cy.batch(() => nodes.forEach(node => node.element.position({ x: node.x, y: node.y })));
+    cy.fit(elements, 60);
+  }
+
+  const links = elements.edges().filter(edge => !edge.data('virtual')).map(edge => ({
+    source: edge.source().id(),
+    target: edge.target().id(),
+    category: edge.data('category'),
+  }));
+  const alignBranches = alpha => {
+    for (const node of nodes) {
+      const parents = [...parentsByChild.get(node.id)].map(id => forceNodesById.get(id)).filter(Boolean);
+      if (!parents.length) continue;
+      const parentCenterX = parents.reduce((sum, parent) => sum + parent.x, 0) / parents.length;
+      node.vx += (parentCenterX - node.x) * 0.025 * alpha;
+    }
+  };
+  forceNodesById = new Map(nodes.map(node => [node.id, node]));
+
+  let initialTicks = 0;
+  const graphAtStart = cy;
+  const initialViewport = { zoom: cy.zoom(), pan: cy.pan() };
+
+  forceSimulation = window.d3.forceSimulation(nodes)
+    .alpha(1)
+    .alphaTarget(0)
+    .alphaDecay(0.035)
+    .velocityDecay(0.38)
+    .force('link', window.d3.forceLink(links)
+      .id(node => node.id)
+      .distance(link => ['current_marriage', 'former_marriage'].includes(link.category) ? forceSettings.edgeLength * 0.72 : forceSettings.edgeLength)
+      .strength(0.28))
+    .force('charge', window.d3.forceManyBody().strength(-forceSettings.repulsion).distanceMax(2400))
+    .force('collide', window.d3.forceCollide(node => node.radius + forceSettings.minGap / 2).strength(1).iterations(3))
+    .force('lineage', alignBranches)
+    .force('center', window.d3.forceCenter(centerX, centerY).strength(0.015))
+    .force('x', window.d3.forceX(centerX).strength(0.0015))
+    .force('y', window.d3.forceY(node => centerY + (node.generation - maxGeneration / 2) * forceSettings.edgeLength * 0.85).strength(0.035))
+    .on('tick', () => {
+      cy.batch(() => nodes.forEach(node => {
+        if (!node.element.removed() && !node.element.hasClass('hidden')) {
+          node.element.position({ x: node.x, y: node.y });
+        }
+      }));
+      if (fit && ++initialTicks === 180) {
+        const pan = graphAtStart.pan();
+        const untouched = Math.abs(graphAtStart.zoom() - initialViewport.zoom) < 0.01
+          && Math.abs(pan.x - initialViewport.pan.x) < 1
+          && Math.abs(pan.y - initialViewport.pan.y) < 1;
+        if (untouched && cy === graphAtStart) {
+          graphAtStart.fit(graphAtStart.elements().not('.hidden'), 60);
+          graphAtStart.animate({ fit: { eles: graphAtStart.elements().not('.hidden'), padding: 60 }, duration: 500 });
+        }
+      }
+    });
+
+  const pinNode = event => {
+    const node = forceNodesById.get(event.target.id());
+    if (!node) return;
+    const position = event.target.position();
+    node.fx = position.x;
+    node.fy = position.y;
+    forceSimulation?.alphaTarget(0.08).restart();
+  };
+  const moveNode = event => {
+    const node = forceNodesById.get(event.target.id());
+    if (!node) return;
+    const position = event.target.position();
+    node.fx = position.x;
+    node.fy = position.y;
+  };
+  const releaseNode = event => {
+    const node = forceNodesById.get(event.target.id());
+    if (!node) return;
+    node.fx = null;
+    node.fy = null;
+    forceSimulation?.alphaTarget(0.025).restart();
+  };
+  forceDragHandlers = { grab: pinNode, drag: moveNode, free: releaseNode };
+  cy.on('grab', 'node', pinNode);
+  cy.on('drag', 'node', moveNode);
+  cy.on('free', 'node', releaseNode);
+  return true;
+}
+
+function runLayout({ fit = true } = {}) {
+  stopForceSimulation();
+  const name = $('#layout').value;
+  if (name === 'organic') {
+    if (!window.ForceGraph) {
+      toast('Organische Ansicht konnte nicht geladen werden.', 5000);
+      $('#layout').value = 'fcose';
+      buildFilters();
+      return runLayout({ fit });
+    }
+    $('#cy').hidden = true;
+    $('#organic-graph').hidden = false;
+    startOrganicLayout(fit);
+    return;
+  }
+  if (organicGraph) organicGraph.pauseAnimation();
+  $('#organic-graph').hidden = true;
+  $('#cy').hidden = false;
+  cy.resize();
+  let eles = cy.elements().not('.hidden');
+  if (name === 'dagre' && kind.layoutExcludeEdges) eles = eles.not(kind.layoutExcludeEdges);
+  if (name === 'fcose' && startForceSimulation(eles, { fit })) return;
+
+  const options = { name, animate: true, animationDuration: 1250, animationEasing: 'ease-out-cubic', fit, padding: 60 };
+  if (name === 'dagre') Object.assign(options, { rankDir: 'TB', nodeSep: 85, rankSep: 155, nodeDimensionsIncludeLabels: true });
+  if (name === 'circle') Object.assign(options, { avoidOverlap: true, nodeDimensionsIncludeLabels: true, spacingFactor: 1.8 });
+  if (name === 'fcose') Object.assign(options, {
+    quality: 'default', randomize: false, nodeRepulsion: 9000,
+    idealEdgeLength: 130, nodeSeparation: 90, numIter: 2500,
+  });
+  eles.layout(options).run();
+}
+
+// ---------- Filter ----------
+function countBy(coll, fn) {
+  const m = new Map();
+  coll.forEach(x => { const k = fn(x); m.set(k, (m.get(k) || 0) + 1); });
+  return [...m.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+}
+
+function checkGroup(title, entries, set, swatch, lineSwatch = false, formatValue = value => String(value)) {
+  const box = el('div', {}, el('h3', {}, title));
+  for (const [value, count] of entries) {
+    const cb = el('input', { type: 'checkbox' });
+    cb.checked = !set.has(value);
+    cb.addEventListener('change', () => { cb.checked ? set.delete(value) : set.add(value); applyFilters(); });
+    const sw = swatch ? el('span', { className: 'swatch' + (lineSwatch ? ' line' : '') }) : null;
+    if (sw) sw.style.background = swatch(value);
+    box.append(el('label', { className: 'check' }, cb, sw, formatValue(value), el('span', { className: 'count' }, String(count))));
+  }
+  return box;
+}
+
+function buildFilters() {
+  const f = $('#filters');
+  f.replaceChildren();
+  const nodes = cy.nodes(), edges = cy.edges();
+
+  if (project.kind !== 'family') {
+    f.append(checkGroup('Knotentypen', countBy(nodes, n => n.data('type')), hidden.types));
+  }
+  for (const p of kind.filterProps || []) {
+    hidden.props[p] ??= new Set();
+    const colors = { ...ATTITUDE_COLORS, ...GENDER_COLORS };
+    const withProp = nodes.filter(n => n.data('props')[p] != null);
+    const title = p === 'sex' ? 'Geschlecht' : `Eigenschaft: ${p}`;
+    const format = p === 'sex' ? value => ({ m: 'Männlich', f: 'Weiblich' }[value] || String(value)) : value => String(value);
+    f.append(checkGroup(title, countBy(withProp, n => n.data('props')[p] || '(leer)'), hidden.props[p], v => colors[v] || '#888', false, format));
+  }
+  if (kind.numericFilter) {
+    const nf = kind.numericFilter;
+    const out = el('span', { className: 'count' }, String(minNumeric));
+    const range = el('input', { type: 'range', min: nf.min, max: nf.max, step: 1, value: minNumeric });
+    range.addEventListener('input', () => { minNumeric = Number(range.value); out.textContent = range.value; applyFilters(); });
+    f.append(el('h3', {}, nf.label), el('label', { className: 'check' }, range, out));
+  }
+  const edgeCounts = new Map(countBy(edges, e => e.data('type')));
+  const relationTypeEntries = project.relationTypes?.length
+    ? project.relationTypes.map(relation => [relation.name, edgeCounts.get(relation.name) || 0])
+    : [...edgeCounts.entries()];
+  f.append(checkGroup('Beziehungstypen', relationTypeEntries, hidden.edgeTypes, edgeColor, true));
+
+  const legend = el('div', {}, el('h3', {}, 'Legende'));
+  for (const [name, color] of kind.legend) {
+    const sw = el('span', { className: 'swatch' });
+    sw.style.background = color;
+    legend.append(el('label', { className: 'check' }, sw, name));
+  }
+  if (project.kind === 'stakeholder') legend.append(el('p', { className: 'hint' }, 'Knotengröße = Einfluss'));
+  f.append(legend);
+  if (project.kind === 'family' && $('#layout').value === 'fcose') {
+    const controls = el('section', { className: 'force-controls' }, el('h3', {}, 'Kräfte'));
+    const addSlider = (title, key, min, max, step) => {
+      const value = el('span', { className: 'count' }, String(forceSettings[key]));
+      const slider = el('input', { type: 'range', min, max, step, value: forceSettings[key] });
+      slider.addEventListener('input', () => {
+        forceSettings[key] = Number(slider.value);
+        value.textContent = slider.value;
+        runLayout({ fit: false });
+      });
+      controls.append(el('label', { className: 'force-setting' },
+        el('span', {}, title),
+        slider,
+        value));
+    };
+    addSlider('Abstoßung', 'repulsion', 3000, 9000, 300);
+    addSlider('Kantenabstand', 'edgeLength', 450, 1350, 45);
+    addSlider('Mindestabstand', 'minGap', 190, 380, 5);
+    f.append(controls);
+  }
+  f.append(el('p', { className: 'hint' }, 'Tipp: Klick auf einen Knoten hebt sein Umfeld hervor. Knoten lassen sich ziehen.'));
+}
+
+function applyFilters() {
+  cy.batch(() => {
+    cy.nodes().forEach(n => {
+      const props = n.data('props');
+      let hide = hidden.types.has(n.data('type'));
+      for (const [p, set] of Object.entries(hidden.props)) {
+        if (props[p] != null && set.has(props[p] || '(leer)')) hide = true;
+      }
+      const nf = kind.numericFilter;
+      if (nf && props[nf.prop] != null && Number(props[nf.prop]) < minNumeric) hide = true;
+      n.toggleClass('hidden', hide);
+    });
+    cy.edges().forEach(e => e.toggleClass('hidden', hidden.edgeTypes.has(e.data('type'))));
+  });
+  if ($('#layout').value === 'organic') startOrganicLayout(false);
+}
+
+// ---------- Hervorhebung & Suche ----------
+function highlight(ele) {
+  cy.batch(() => {
+    cy.elements().removeClass('faded showlabel');
+    if (!ele) return;
+    const hood = ele.isNode() ? ele.closedNeighborhood() : ele.union(ele.connectedNodes());
+    cy.elements().not(hood).addClass('faded');
+    hood.edges().addClass('showlabel');
+  });
+}
+
+function search(term, zoom) {
+  cy.nodes().removeClass('match');
+  const t = term.trim().toLowerCase();
+  if (!t) { highlight(null); return; }
+  const hits = cy.nodes().filter(n => n.data('label').toLowerCase().includes(t)
+    || Object.values(n.data('props')).some(v => String(v ?? '').toLowerCase().includes(t)));
+  cy.batch(() => {
+    cy.elements().addClass('faded');
+    hits.removeClass('faded').addClass('match');
+  });
+  if (zoom && hits.length && $('#layout').value === 'organic') {
+    const ids = new Set(hits.map(node => node.id()));
+    if (hits.length === 1) {
+      const match = organicGraph.graphData().nodes.find(node => ids.has(node.id));
+      if (match) organicGraph.centerAt(match.x, match.y, 600).zoom(2.5, 600);
+    } else organicGraph.zoomToFit(600, 80, node => ids.has(node.id));
+  } else if (zoom && hits.length) cy.animate({ fit: { eles: hits, padding: 120 }, duration: 600, easing: 'ease-in-out-cubic' });
+}
+
+// ---------- Events ----------
+function bindEvents() {
+  cy.on('tap', 'node', async evt => {
+    const node = evt.target;
+    if (connectMode) return handleConnectTap(node);
+    highlight(node);
+    showNodePanel(node);
+  });
+  cy.on('tap', 'edge', evt => {
+    if (connectMode) return;
+    highlight(evt.target);
+    showEdgePanel(evt.target);
+  });
+  cy.on('tap', evt => {
+    if (evt.target !== cy) return;
+    if (connectMode) { exitConnectMode(); toast('Verbindungsmodus beendet'); }
+    highlight(null);
+    cy.nodes().removeClass('match');
+    showEmptyPanel();
+  });
+  cy.on('dbltap', 'node', evt => cy.animate({ center: { eles: evt.target }, zoom: 1.6, duration: 500 }));
+}
+
+// ---------- Panel ----------
+function showEmptyPanel() {
+  $('#panel').replaceChildren(
+    el('h2', {}, project.name),
+    el('p', { className: 'hint' }, `${cy.nodes().length} Knoten · ${cy.edges().length} Beziehungen`),
+    el('p', { className: 'hint' }, 'Element anklicken, um Details anzusehen. Änderungen starten erst über die Aktion im Detailbereich.'),
+    el('div', { className: 'mode-actions' },
+      el('button', { className: 'primary', onclick: () => addNode().catch(err => toast('Knoten konnte nicht hinzugefügt werden: ' + err.message, 5000)) }, 'Person hinzufügen'),
+      el('button', { onclick: () => startConnect() }, 'Beziehung hinzufügen')),
+  );
+}
+
+function readOnlyProperties(properties, hiddenKeys = []) {
+  const labels = {
+    id: 'Excel-ID', display_name: 'Anzeigename', family_name: 'Familienname',
+    given_name: 'Vorname', maiden_name: 'Geburtsname', sex: 'Geschlecht',
+    birth_date: 'Geburtsdatum', death_date: 'Sterbedatum', profession: 'Beruf',
+    birth_place: 'Geburtsort', death_place: 'Sterbeort',
+    birth_date_estimated: 'Geburtsdatum geschätzt', death_date_estimated: 'Sterbedatum geschätzt',
+  };
+  const rows = Object.entries(properties || {}).filter(([key, value]) =>
+    !hiddenKeys.includes(key) && value !== null && value !== undefined && value !== '',
+  );
+  if (!rows.length) return el('p', { className: 'hint' }, 'Keine weiteren Angaben.');
+
+  const list = el('dl', { className: 'view-properties' });
+  for (const [key, rawValue] of rows) {
+    let value = rawValue;
+    if (key === 'sex') value = rawValue === 'm' ? 'Männlich' : rawValue === 'f' ? 'Weiblich' : rawValue;
+    else if (typeof rawValue === 'boolean') value = rawValue ? 'Ja' : 'Nein';
+    else if (typeof rawValue === 'object') value = JSON.stringify(rawValue);
+    list.append(el('div', { className: 'view-property' },
+      el('dt', {}, labels[key] || key),
+      el('dd', {}, String(value))));
+  }
+  return list;
+}
+
+function propsEditor(props) {
+  const box = el('div');
+  const addRow = (k = '', v = '') => {
+    const key = el('input', { placeholder: 'Eigenschaft', value: k });
+    const val = el('input', { placeholder: 'Wert', value: v ?? '' });
+    const row = el('div', { className: 'prop-row' }, key, val, el('button', { type: 'button', title: 'Entfernen', onclick: () => row.remove() }, '×'));
+    box.append(row);
+  };
+  Object.entries(props).forEach(([k, v]) => addRow(k, v));
+  const wrap = el('div', {}, el('h3', {}, 'Eigenschaften'), box,
+    el('button', { type: 'button', onclick: () => addRow() }, '+ Eigenschaft'));
+  wrap.read = () => {
+    const out = {};
+    box.querySelectorAll('.prop-row').forEach(r => {
+      const [k, v] = r.querySelectorAll('input');
+      const key = k.value.trim();
+      if (!key) return;
+      const raw = v.value.trim();
+      out[key] = raw === '' ? null : (/^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw);
+    });
+    return out;
+  };
+  return wrap;
+}
+
+function familyPropsEditor(props) {
+  const fieldKeys = new Set([
+    'id', 'display_name', 'family_name', 'given_name', 'sex', 'maiden_name',
+    'birth_date', 'death_date', 'profession', 'birth_place', 'death_place',
+    'birth_date_estimated', 'death_date_estimated',
+  ]);
+  const extras = propsEditor(Object.fromEntries(Object.entries(props).filter(([key]) => !fieldKeys.has(key))));
+  const excelId = el('input', { value: props.id ?? '', readOnly: true });
+  const familyName = el('input', { value: (props.family_name ?? '').toLocaleUpperCase('de-DE') });
+  const givenName = el('input', { value: props.given_name ?? '' });
+  const maidenName = el('input', { value: props.maiden_name ?? '' });
+  const sex = el('select', {},
+    el('option', { value: '' }, 'Nicht angegeben'),
+    el('option', { value: 'm' }, 'Männlich'),
+    el('option', { value: 'f' }, 'Weiblich'));
+  sex.value = props.sex ?? '';
+  const profession = el('input', { value: props.profession ?? '' });
+  const birthPlace = el('input', { value: props.birth_place ?? '' });
+  const deathPlace = el('input', { value: props.death_place ?? '' });
+
+  const dateField = (title, dateValue, estimatedValue) => {
+    const date = el('input', { type: 'date', value: dateValue ?? '' });
+    const estimated = el('input', { type: 'checkbox' });
+    estimated.checked = Boolean(estimatedValue);
+    estimated.disabled = !date.value;
+    date.addEventListener('input', () => {
+      estimated.disabled = !date.value;
+      if (!date.value) estimated.checked = false;
+    });
+    const checkLabel = el('label', { className: 'field-check' }, estimated, document.createTextNode('Geschätzt'));
+    return {
+      element: el('div', { className: 'field full-width' }, el('span', {}, title), date, checkLabel),
+      read: () => ({ date: date.value || null, estimated: date.value ? estimated.checked : null }),
+    };
+  };
+
+  const birthDate = dateField('Geburtsdatum', props.birth_date, props.birth_date_estimated);
+  const deathDate = dateField('Sterbedatum', props.death_date, props.death_date_estimated);
+  const displayNamePreview = el('strong', {});
+  const updateDisplayName = () => {
+    const surname = familyName.value.trim().toLocaleUpperCase('de-DE');
+    const firstName = givenName.value.trim();
+    displayNamePreview.textContent = [surname, firstName].filter(Boolean).join(' ') || 'Noch kein Name';
+  };
+  familyName.addEventListener('input', updateDisplayName);
+  familyName.addEventListener('blur', () => {
+    familyName.value = familyName.value.toLocaleUpperCase('de-DE');
+    updateDisplayName();
+  });
+  givenName.addEventListener('input', updateDisplayName);
+  updateDisplayName();
+  const wrap = el('div', { className: 'person-properties' },
+    el('h3', {}, 'Personendaten'),
+    el('div', { className: 'field full-width' }, el('span', {}, 'Anzeigename'), displayNamePreview),
+    el('label', { className: 'field' }, el('span', {}, 'Excel-ID'), excelId),
+    el('label', { className: 'field' }, el('span', {}, 'Familienname'), familyName),
+    el('label', { className: 'field' }, el('span', {}, 'Vorname'), givenName),
+    el('label', { className: 'field' }, el('span', {}, 'Geburtsname'), maidenName),
+    el('label', { className: 'field' }, el('span', {}, 'Geschlecht'), sex),
+    birthDate.element,
+    deathDate.element,
+    el('label', { className: 'field' }, el('span', {}, 'Beruf'), profession),
+    el('label', { className: 'field' }, el('span', {}, 'Geburtsort'), birthPlace),
+    el('label', { className: 'field' }, el('span', {}, 'Sterbeort'), deathPlace),
+    extras);
+  wrap.read = () => ({
+    id: props.id ?? null,
+    family_name: familyName.value.trim().toLocaleUpperCase('de-DE') || null,
+    given_name: givenName.value.trim() || null,
+    maiden_name: maidenName.value.trim() || null,
+    sex: sex.value || null,
+    birth_date: birthDate.read().date,
+    birth_date_estimated: birthDate.read().estimated,
+    death_date: deathDate.read().date,
+    death_date_estimated: deathDate.read().estimated,
+    profession: profession.value.trim() || null,
+    birth_place: birthPlace.value.trim() || null,
+    death_place: deathPlace.value.trim() || null,
+    ...extras.read(),
+  });
+  return wrap;
+}
+
+function datalist(id, values) {
+  return el('datalist', { id }, ...[...new Set(values)].map(v => el('option', { value: v })));
+}
+
+function showNodePanel(node, mode = 'view') {
+  const d = node.data();
+  const isFamily = project.kind === 'family';
+  const neighbors = el('ul', { className: 'neighbors' });
+  node.connectedEdges().forEach(e => {
+    const other = e.source().same(node) ? e.target() : e.source();
+    const direction = e.source().same(node) ? '→' : '←';
+    neighbors.append(el('li', { onclick: () => { other.select(); highlight(other); showNodePanel(other); } },
+      `${direction} ${e.data('type')}: ${other.data('label')}`));
+  });
+
+  const deleteNode = async () => {
+    if (!confirm(`„${d.label}“ und alle Beziehungen löschen?`)) return;
+    try {
+      await api('DELETE', `/api/nodes/${d.dbId}`);
+      node.animate({ style: { opacity: 0 }, duration: 300, complete: () => {
+        cy.remove(node); buildFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
+      } });
+    } catch (error) { toast('Löschen fehlgeschlagen: ' + error.message, 5000); }
+  };
+
+  if (mode === 'view') {
+    $('#panel').replaceChildren(
+      el('h2', {}, d.label),
+      readOnlyProperties(d.props, ['display_name']),
+      el('div', { className: 'mode-actions' },
+        el('button', { className: 'primary', onclick: () => showNodePanel(node, 'edit') }, 'Ändern'),
+        el('button', { onclick: () => startConnect(node) }, 'Beziehung hinzufügen'),
+        el('button', { className: 'danger', onclick: deleteNode }, 'Löschen')),
+      el('h3', {}, `Beziehungen (${node.degree()})`), neighbors,
+    );
+    return;
+  }
+
+  const label = isFamily ? null : el('input', { value: d.label });
+  const type = el('input', { value: d.type, list: 'dl-ntypes' });
+  const props = isFamily ? familyPropsEditor(d.props) : propsEditor(d.props);
+  const fields = isFamily ? [] : [el('label', { className: 'field' }, el('span', {}, 'Bezeichnung'), label)];
+  if (!isFamily) {
+    fields.push(
+      el('label', { className: 'field' }, el('span', {}, 'Typ'), type),
+      datalist('dl-ntypes', cy.nodes().map(n => n.data('type')).concat(Object.keys(kind.propTemplate))),
+    );
+  }
+  const save = async () => {
+    try {
+      const nextProps = props.read();
+      const nextLabel = isFamily
+        ? [nextProps.family_name, nextProps.given_name].filter(Boolean).join(' ')
+        : label.value.trim();
+      if (!nextLabel) throw new Error('Bitte Familienname und/oder Vorname eingeben.');
+      const n = await api('PUT', `/api/nodes/${d.dbId}`, { label: nextLabel, type: type.value.trim(), props: nextProps });
+      node.data(nodeData(n));
+      buildFilters(); applyFilters();
+      runLayout({ fit: false });
+      showNodePanel(node);
+      toast('Gespeichert');
+    } catch (err) { toast('Fehler: ' + err.message, 5000); }
+  };
+
+  $('#panel').replaceChildren(
+    el('h2', {}, 'Person ändern'),
+    ...fields,
+    el('div', { className: 'edit-mode' }, props),
+    el('div', { className: 'mode-actions' },
+      el('button', { className: 'primary', onclick: save }, 'Speichern'),
+      el('button', { onclick: () => showNodePanel(node) }, 'Abbrechen')),
+  );
+}
+
+function showEdgePanel(edge, mode = 'view') {
+  const d = edge.data();
+  const source = edge.source().data('label');
+  const target = edge.target().data('label');
+  const sourceProperties = d.props.source_relationship ? { source_relationship: d.props.source_relationship } : {};
+  if (Array.isArray(d.props.source_relationships)) sourceProperties.source_relationships = d.props.source_relationships;
+  const editableProperties = Object.fromEntries(Object.entries(d.props).filter(([key]) =>
+    key !== 'source_relationship' && key !== 'source_relationships'));
+  const deleteEdge = async () => {
+    if (!confirm('Diese Beziehung wirklich löschen?')) return;
+    try {
+      await api('DELETE', `/api/edges/${d.dbId}`);
+      cy.remove(edge); buildFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
+    } catch (error) { toast('Löschen fehlgeschlagen: ' + error.message, 5000); }
+  };
+
+  if (d.virtual) {
+    $('#panel').replaceChildren(
+      el('h2', {}, 'Abgeleitete Gegenrichtung'),
+      el('p', { className: 'hint' }, `${source} → ${target}`),
+      readOnlyProperties({ relationship_type: d.type, ...editableProperties }),
+      el('p', { className: 'hint' }, 'Dieser Gegenpfeil wird aus der gespeicherten Eltern-/Kindbeziehung abgeleitet. Die Filter können beide Richtungen unabhängig ein- und ausblenden.'),
+    );
+    return;
+  }
+
+  if (mode === 'view') {
+    $('#panel').replaceChildren(
+      el('h2', {}, 'Beziehung'),
+      el('p', { className: 'hint' }, `${source} → ${target}`),
+      readOnlyProperties({ relationship_type: d.type, ...editableProperties }),
+      el('div', { className: 'mode-actions' },
+        el('button', { className: 'primary', onclick: () => showEdgePanel(edge, 'edit') }, 'Ändern'),
+        el('button', { className: 'danger', onclick: deleteEdge }, 'Löschen')),
+    );
+    return;
+  }
+
+  const type = el('select', {}, ...(project.relationTypes || []).map(relation =>
+    el('option', { value: relation.name }, relation.name)));
+  type.value = d.type;
+  const props = propsEditor(editableProperties);
+  const save = async () => {
+    try {
+      const e = await api('PUT', `/api/edges/${d.dbId}`, { type: type.value.trim(), props: { ...sourceProperties, ...props.read() } });
+      edge.data(edgeData(e));
+      buildFilters(); applyFilters();
+      runLayout({ fit: false });
+      showEdgePanel(edge);
+      toast('Gespeichert');
+    } catch (err) { toast('Fehler: ' + err.message, 5000); }
+  };
+  $('#panel').replaceChildren(
+    el('h2', {}, 'Beziehung ändern'),
+    el('p', { className: 'hint' }, `${source} → ${target}`),
+    el('label', { className: 'field' }, el('span', {}, 'Beziehungstyp'), type),
+    el('div', { className: 'edit-mode' }, props),
+    el('div', { className: 'mode-actions' },
+      el('button', { className: 'primary', onclick: save }, 'Speichern'),
+      el('button', { onclick: () => showEdgePanel(edge) }, 'Abbrechen')),
+  );
+}
+
+// ---------- Anlegen ----------
+async function addNode() {
+  const t = kind.defaultNodeType;
+  const props = { ...(kind.propTemplate[t] || {}) };
+  if (project.kind === 'family' && !props.id) props.id = `APP-${crypto.randomUUID()}`;
+  const n = await api('POST', `/api/projects/${project.id}/nodes`, { label: 'Neuer Knoten', type: t, props });
+  const ext = cy.extent();
+  const node = cy.add({ group: 'nodes', data: nodeData(n), position: { x: (ext.x1 + ext.x2) / 2, y: (ext.y1 + ext.y2) / 2 } });
+  node.style('opacity', 0).animate({ style: { opacity: 1 }, duration: 400 });
+  buildFilters();
+  runLayout({ fit: false });
+  cy.elements().unselect(); node.select();
+  highlight(node); showNodePanel(node, 'edit');
+  $('#panel input').select();
+}
+
+function startConnect(source = null) {
+  connectMode = true;
+  $('#btn-connect')?.classList.add('active');
+  if (source) { connectSource = source; source.addClass('connect-source'); toast('Zielknoten anklicken', 0); }
+  else toast('Quellknoten anklicken', 0);
+}
+
+function exitConnectMode() {
+  connectMode = false;
+  if (connectSource) connectSource.removeClass('connect-source');
+  connectSource = null;
+  connectTarget = null;
+  $('#btn-connect')?.classList.remove('active');
+}
+
+function handleConnectTap(node) {
+  if (!connectSource) {
+    connectSource = node; node.addClass('connect-source');
+    toast('Zielknoten anklicken', 0);
+    return;
+  }
+  if (node.same(connectSource)) return;
+  connectTarget = node;
+  const relationTypes = project.relationTypes || [];
+  $('#relation-type-select').replaceChildren(...relationTypes.map(relation =>
+    el('option', { value: relation.name }, relation.name)));
+  $('#relation-endpoints').textContent = `${connectSource.data('label')} → ${node.data('label')}`;
+  $('#relation-message').textContent = relationTypes.length ? '' : 'Für dieses Netzwerk sind noch keine Beziehungstypen definiert.';
+  $('#btn-confirm-relation').disabled = relationTypes.length === 0;
+  $('#relation-dialog').showModal();
+}
+
+async function createConnectedEdge() {
+  if (!connectSource || !connectTarget) return;
+  const source = connectSource;
+  const target = connectTarget;
+  const type = $('#relation-type-select').value;
+  if (!type) return;
+  try {
+    const networkId = project.id;
+    const edgeRecord = await api('POST', `/api/projects/${networkId}/edges`, {
+      source: source.data('dbId'), target: target.data('dbId'), type, props: {},
+    });
+    $('#relation-dialog').close();
+    exitConnectMode();
+    await loadProject(networkId);
+    const edge = cy.getElementById('e' + edgeRecord.id);
+    if (!edge.length) return;
+    cy.elements().unselect(); edge.select();
+    highlight(edge); showEdgePanel(edge);
+    toast('Beziehung angelegt');
+  } catch (error) {
+    $('#relation-message').textContent = 'Beziehung konnte nicht gespeichert werden: ' + error.message;
+  }
+}
+
+// ---------- Export ----------
+function download(name, href) {
+  const a = el('a', { href, download: name });
+  document.body.append(a); a.click(); a.remove();
+}
+
+const PERSON_SHEET_HEADERS = [
+  'id', 'display_name', 'family_name', 'given_name', 'sex', 'maiden_name',
+  'birth_date', 'death_date', 'profession', 'birth_place', 'death_place',
+  'birth_date_estimated', 'death_date_estimated',
+];
+const RELATION_SHEET_HEADERS = ['id', 'person_id', 'related_person_id', 'relationship_type'];
+
+function familyRelationshipRows(graph) {
+  const rows = [];
+  let generatedId = 1;
+  const add = row => rows.push(RELATION_SHEET_HEADERS.map(key => row[key] ?? ''));
+  const byId = new Map(graph.nodes.map(node => [node.id, node]));
+
+  for (const edge of graph.edges) {
+    const sourceRows = edge.props?.source_relationships
+      || (edge.props?.source_relationship ? [edge.props.source_relationship] : []);
+    if (sourceRows.length) {
+      sourceRows.forEach(add);
+      continue;
+    }
+
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    if (!source?.props?.id || !target?.props?.id) continue;
+    let relationType;
+    let personId;
+    let relatedPersonId;
+    const definition = graph.project.relationTypes?.find(item => item.name === edge.type);
+    if (edge.type === 'ist Elternteil von') {
+      personId = target.props.id;
+      relatedPersonId = source.props.id;
+      relationType = source.props.sex === 'm' ? 'hasFather' : 'hasMother';
+    } else if (edge.type === 'ist Kind von') {
+      personId = source.props.id;
+      relatedPersonId = target.props.id;
+      relationType = 'ist Kind von';
+    } else if (['ist verheiratet mit', 'ist geschieden von'].includes(edge.type)) {
+      personId = source.props.id;
+      relatedPersonId = target.props.id;
+      const isFormer = edge.type === 'ist geschieden von';
+      relationType = source.props.sex === 'f'
+        ? (isFormer ? 'hasExHusband' : 'hasHusband')
+        : source.props.sex === 'm'
+          ? (isFormer ? 'hasExWife' : 'hasWife')
+          : (isFormer ? 'hasExPartner' : 'hasPartner');
+    } else if (definition) {
+      personId = source.props.id;
+      relatedPersonId = target.props.id;
+      relationType = edge.type;
+    } else {
+      continue;
+    }
+    add({ id: `APP-${generatedId++}`, person_id: personId, related_person_id: relatedPersonId, relationship_type: relationType });
+  }
+  return rows;
+}
+
+function buildFamilyWorkbook(graph) {
+  if (!window.XLSX) throw new Error('Die Excel-Bibliothek konnte nicht geladen werden.');
+  if (graph.project.kind !== 'family') throw new Error('Der Excel-Export ist derzeit nur für Familienstammbäume verfügbar.');
+  const people = graph.nodes.map(node => PERSON_SHEET_HEADERS.map(key => {
+    if (key === 'display_name') return node.label || '';
+    return node.props?.[key] ?? '';
+  }));
+  const workbook = XLSX.utils.book_new();
+  const peopleSheet = XLSX.utils.aoa_to_sheet([PERSON_SHEET_HEADERS, ...people]);
+  const relationshipSheet = XLSX.utils.aoa_to_sheet([RELATION_SHEET_HEADERS, ...familyRelationshipRows(graph)]);
+  XLSX.utils.book_append_sheet(workbook, peopleSheet, 'persons');
+  XLSX.utils.book_append_sheet(workbook, relationshipSheet, 'relationships');
+  return workbook;
+}
+
+async function exportFamilyWorkbook() {
+  const graph = await api('GET', `/api/projects/${project.id}/graph`);
+  const workbook = buildFamilyWorkbook(graph);
+  XLSX.writeFile(workbook, `${project.name}.xlsx`);
+}
+
+function openExcelDialog() {
+  pendingExcelImport = null;
+  $('#excel-file').value = '';
+  $('#excel-file').disabled = Boolean(window.isNetworkDemoMode);
+  $('#excel-message').textContent = window.isNetworkDemoMode
+    ? 'Demo-Modus: Export ist verfügbar; Import ist deaktiviert und ändert keine Supabase-Daten.'
+    : 'Import aktualisiert oder ergänzt Datensätze anhand der Excel-ID; er löscht keine vorhandenen Einträge.';
+  $('#btn-preview-import').disabled = true;
+  $('#btn-confirm-import').disabled = true;
+  $('#btn-preview-import').hidden = Boolean(window.isNetworkDemoMode);
+  $('#btn-confirm-import').hidden = Boolean(window.isNetworkDemoMode);
+  $('#excel-dialog').showModal();
+}
+
+const PARENT_RELATION_TYPES = new Set(['hasMother', 'hasFather', 'ist Elternteil von', 'ist Kind von']);
+const CURRENT_PARTNER_RELATION_TYPES = new Set(['hasHusband', 'hasWife', 'hasPartner', 'ist verheiratet mit']);
+const FORMER_PARTNER_RELATION_TYPES = new Set(['hasExHusband', 'hasExWife', 'hasExPartner', 'ist geschieden von']);
+
+function excelCellText(value) {
+  return value == null ? '' : String(value).trim();
+}
+
+function normalizeExcelDate(value, fieldName) {
+  if (value === '' || value === null || value === undefined) return null;
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString().slice(0, 10);
+  if (typeof value === 'number') {
+    const parts = XLSX.SSF.parse_date_code(value);
+    if (parts) return `${String(parts.y).padStart(4, '0')}-${String(parts.m).padStart(2, '0')}-${String(parts.d).padStart(2, '0')}`;
+  }
+  const date = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const parsed = new Date(`${date}T00:00:00Z`);
+    if (!Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date) return date;
+  }
+  throw new Error(`${fieldName} muss ein gültiges Datum im Format YYYY-MM-DD sein.`);
+}
+
+function normalizeEstimatedFlag(value, fieldName) {
+  if (value === '' || value === null || value === undefined) return null;
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'ja', 'yes'].includes(normalized)) return true;
+  if (['false', '0', 'nein', 'no'].includes(normalized)) return false;
+  throw new Error(`${fieldName} darf nur TRUE, FALSE oder leer sein.`);
+}
+
+async function previewFamilyWorkbook(file) {
+  if (!file) throw new Error('Bitte zuerst eine Excel-Datei auswählen.');
+  if (!window.XLSX) throw new Error('Die Excel-Bibliothek konnte nicht geladen werden.');
+  if (project.kind !== 'family') throw new Error('Der Excel-Import ist derzeit nur für Familienstammbäume verfügbar.');
+
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+  const peopleSheet = workbook.Sheets.persons;
+  const relationshipsSheet = workbook.Sheets.relationships;
+  if (!peopleSheet || !relationshipsSheet) throw new Error('Die Arbeitsblätter persons und relationships werden benötigt.');
+
+  const peopleRows = XLSX.utils.sheet_to_json(peopleSheet, { header: 1, raw: true, defval: '', blankrows: false });
+  const relationshipRows = XLSX.utils.sheet_to_json(relationshipsSheet, { header: 1, raw: true, defval: '', blankrows: false });
+  const personHeaders = (peopleRows.shift() || []).map(excelCellText);
+  const relationshipHeaders = (relationshipRows.shift() || []).slice(0, 4).map(excelCellText);
+  if (JSON.stringify(personHeaders) !== JSON.stringify(PERSON_SHEET_HEADERS)) {
+    throw new Error(`persons muss diese Spaltenreihenfolge haben: ${PERSON_SHEET_HEADERS.join(', ')}`);
+  }
+  if (JSON.stringify(relationshipHeaders) !== JSON.stringify(RELATION_SHEET_HEADERS)) {
+    throw new Error(`relationships: Spalten A–D müssen ${RELATION_SHEET_HEADERS.join(', ')} heißen.`);
+  }
+
+  const persons = peopleRows
+    .filter(row => row.slice(0, PERSON_SHEET_HEADERS.length).some(value => value !== '' && value != null))
+    .map(row => Object.fromEntries(PERSON_SHEET_HEADERS.map((key, index) => [key, row[index] ?? ''])));
+  const personIds = new Set();
+  let estimatedDates = 0;
+  for (const person of persons) {
+    person.id = excelCellText(person.id);
+    person.display_name = excelCellText(person.display_name);
+    if (!person.id || !person.display_name) throw new Error('Jede Person braucht id und display_name.');
+    if (personIds.has(person.id)) throw new Error(`Die Personen-ID ${person.id} kommt mehrfach vor.`);
+    personIds.add(person.id);
+    for (const key of ['family_name', 'given_name', 'sex', 'maiden_name', 'profession', 'birth_place', 'death_place']) {
+      person[key] = excelCellText(person[key]);
+    }
+    if (person.sex && !['m', 'f'].includes(person.sex.toLowerCase())) {
+      throw new Error(`sex für Personen-ID ${person.id} muss m, f oder leer sein.`);
+    }
+    person.sex = person.sex.toLowerCase();
+    person.birth_date = normalizeExcelDate(person.birth_date, 'birth_date');
+    person.death_date = normalizeExcelDate(person.death_date, 'death_date');
+    person.birth_date_estimated = normalizeEstimatedFlag(person.birth_date_estimated, 'birth_date_estimated');
+    person.death_date_estimated = normalizeEstimatedFlag(person.death_date_estimated, 'death_date_estimated');
+    if (person.birth_date_estimated === true) estimatedDates += 1;
+    if (person.death_date_estimated === true) estimatedDates += 1;
+  }
+
+  const relationIds = new Set();
+  const relations = relationshipRows
+    .map(row => row.slice(0, 4))
+    .filter(row => row.some(value => value !== '' && value != null))
+    .map(row => Object.fromEntries(RELATION_SHEET_HEADERS.map((key, index) => [key, excelCellText(row[index])] )));
+  for (const relation of relations) {
+    if (!relation.id || !relation.person_id || !relation.related_person_id || !relation.relationship_type) {
+      throw new Error('Jede Beziehung braucht in A–D id, person_id, related_person_id und relationship_type.');
+    }
+    if (relationIds.has(relation.id)) throw new Error(`Die Beziehungs-ID ${relation.id} kommt mehrfach vor.`);
+    relationIds.add(relation.id);
+    if (!personIds.has(relation.person_id) || !personIds.has(relation.related_person_id)) {
+      throw new Error(`Beziehung ${relation.id} verweist auf eine unbekannte Personen-ID.`);
+    }
+    if (relation.person_id === relation.related_person_id) throw new Error(`Beziehung ${relation.id} verbindet eine Person mit sich selbst.`);
+    const knownWorkbookTypes = [
+      ...PARENT_RELATION_TYPES,
+      ...CURRENT_PARTNER_RELATION_TYPES,
+      ...FORMER_PARTNER_RELATION_TYPES,
+    ];
+    const adminDefinedType = project.relationTypes?.some(item => item.name === relation.relationship_type);
+    if (!knownWorkbookTypes.includes(relation.relationship_type) && !adminDefinedType) {
+      throw new Error(`Unbekannter Beziehungstyp: ${relation.relationship_type}.`);
+    }
+  }
+
+  return { persons, relations, estimatedDates };
+}
+
+async function uuidV5(namespace, name) {
+  const namespaceBytes = new Uint8Array(namespace.replaceAll('-', '').match(/.{2}/g).map(byte => parseInt(byte, 16)));
+  const nameBytes = new TextEncoder().encode(name);
+  const input = new Uint8Array(namespaceBytes.length + nameBytes.length);
+  input.set(namespaceBytes);
+  input.set(nameBytes, namespaceBytes.length);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', input));
+  digest[6] = (digest[6] & 0x0f) | 0x50;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = [...digest.slice(0, 16)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function splitIntoBatches(rows, size = 100) {
+  const batches = [];
+  for (let index = 0; index < rows.length; index += size) batches.push(rows.slice(index, index + size));
+  return batches;
+}
+
+async function importFamilyWorkbook(workbookData) {
+  if (window.isNetworkDemoMode || !window.networkSupabase) throw new Error('Import ist nur auf der angemeldeten Homepage verfügbar.');
+  const client = window.networkSupabase;
+  const { data: existingNodes, error: existingNodesError } = await client.from('nodes')
+    .select('id, excel_id, extra_properties, position').eq('network_id', project.id);
+  if (existingNodesError) throw existingNodesError;
+  const existingByExcelId = new Map((existingNodes || []).filter(node => node.excel_id).map(node => [node.excel_id, node]));
+  const internalIdByExcelId = new Map();
+
+  const nodeRows = [];
+  for (const person of workbookData.persons) {
+    const existing = existingByExcelId.get(person.id);
+    const id = existing?.id || await uuidV5(project.id, `person:${person.id}`);
+    internalIdByExcelId.set(person.id, id);
+    nodeRows.push({
+      id,
+      network_id: project.id,
+      display_name: person.display_name,
+      node_type: 'Person',
+      excel_id: person.id,
+      family_name: person.family_name || null,
+      given_name: person.given_name || null,
+      sex: person.sex || null,
+      maiden_name: person.maiden_name || null,
+      birth_date: person.birth_date,
+      death_date: person.death_date,
+      profession: person.profession || null,
+      birth_place: person.birth_place || null,
+      death_place: person.death_place || null,
+      birth_date_estimated: person.birth_date_estimated,
+      death_date_estimated: person.death_date_estimated,
+      extra_properties: existing?.extra_properties || {},
+      position: existing?.position || {},
+    });
+  }
+
+  const { data: existingEdges, error: existingEdgesError } = await client.from('edges')
+    .select('id, properties').eq('network_id', project.id);
+  if (existingEdgesError) throw existingEdgesError;
+  const existingEdgesById = new Map((existingEdges || []).map(edge => [edge.id, edge]));
+  const edgeRecords = [];
+  const partnerGroups = new Map();
+  const parentType = project.relationTypes?.find(item => item.name === 'ist Elternteil von')?.name || 'ist Elternteil von';
+  for (const relation of workbookData.relations) {
+    const definition = project.relationTypes?.find(item => item.name === relation.relationship_type);
+    if (PARENT_RELATION_TYPES.has(relation.relationship_type)) {
+      const sourceExcelId = ['ist Elternteil von', 'ist Kind von'].includes(relation.relationship_type)
+        ? relation.person_id
+        : relation.related_person_id;
+      const targetExcelId = ['ist Elternteil von', 'ist Kind von'].includes(relation.relationship_type)
+        ? relation.related_person_id
+        : relation.person_id;
+      const id = await uuidV5(project.id, `parent:${relation.id}`);
+      const oldProperties = existingEdgesById.get(id)?.properties || {};
+      edgeRecords.push({
+        id, network_id: project.id,
+        source_id: internalIdByExcelId.get(sourceExcelId),
+        target_id: internalIdByExcelId.get(targetExcelId),
+        relation_type: relation.relationship_type === 'ist Kind von'
+          ? 'ist Kind von'
+          : parentType,
+        properties: { ...oldProperties, source_relationship: relation },
+      });
+      continue;
+    }
+
+    const isCurrentPartner = CURRENT_PARTNER_RELATION_TYPES.has(relation.relationship_type)
+      || definition?.category === 'current_marriage';
+    const isFormerPartner = FORMER_PARTNER_RELATION_TYPES.has(relation.relationship_type)
+      || definition?.category === 'former_marriage';
+    if (isCurrentPartner || isFormerPartner) {
+      const category = isFormerPartner ? 'former' : 'current';
+      const catalogCategory = isFormerPartner ? 'former_marriage' : 'current_marriage';
+      const typeName = project.relationTypes?.find(item => item.category === catalogCategory)?.name
+        || (isFormerPartner ? 'ist geschieden von' : 'ist verheiratet mit');
+      const pair = [relation.person_id, relation.related_person_id].sort();
+      const key = `${typeName}:${pair[0]}:${pair[1]}`;
+      const group = partnerGroups.get(key) || { category, typeName, pair, sourceRows: [] };
+      group.sourceRows.push(relation);
+      partnerGroups.set(key, group);
+      continue;
+    }
+
+    if (!definition) throw new Error(`Kein definierter Beziehungstyp für ${relation.relationship_type}.`);
+    const pair = definition.directed
+      ? [relation.person_id, relation.related_person_id]
+      : [relation.person_id, relation.related_person_id].sort();
+    const id = await uuidV5(project.id, `custom:${relation.id}`);
+    const oldProperties = existingEdgesById.get(id)?.properties || {};
+    edgeRecords.push({
+      id, network_id: project.id,
+      source_id: internalIdByExcelId.get(pair[0]),
+      target_id: internalIdByExcelId.get(pair[1]),
+      relation_type: definition.name,
+      properties: { ...oldProperties, source_relationship: relation },
+    });
+  }
+
+  for (const { category, typeName, pair, sourceRows } of partnerGroups.values()) {
+    const id = await uuidV5(project.id, `partner:${category}:${pair[0]}:${pair[1]}`);
+    const oldProperties = existingEdgesById.get(id)?.properties || {};
+    const { source_relationship: _sourceRelationship, source_relationships: _sourceRelationships, ...customProperties } = oldProperties;
+    edgeRecords.push({
+      id, network_id: project.id,
+      source_id: internalIdByExcelId.get(pair[0]),
+      target_id: internalIdByExcelId.get(pair[1]),
+      relation_type: typeName,
+      properties: { ...customProperties, source_relationships: sourceRows },
+    });
+  }
+
+  for (const batch of splitIntoBatches(nodeRows)) {
+    const { error } = await client.from('nodes').upsert(batch, { onConflict: 'id' });
+    if (error) throw error;
+  }
+  for (const batch of splitIntoBatches(edgeRecords)) {
+    const { error } = await client.from('edges').upsert(batch, { onConflict: 'id' });
+    if (error) throw error;
+  }
+}
+
+async function callAccessFunction(body) {
+  const { data, error } = await authClient.functions.invoke('manage-network-access', { body });
+  if (error) throw new Error(error.message || 'Zugriffsverwaltung fehlgeschlagen.');
+  if (data?.error) throw new Error(data.error);
+  return data;
+}
+
+async function refreshAdminControls(userId) {
+  const { data, error } = await authClient.from('app_admins')
+    .select('user_id').eq('user_id', userId).maybeSingle();
+  if (error) throw error;
+  const isAdmin = Boolean(data);
+  $('#btn-admin').hidden = !isAdmin;
+  $('#btn-create-network').hidden = !isAdmin;
+}
+
+async function refreshAccessMembers() {
+  const networkId = $('#access-network').value;
+  const list = $('#access-members');
+  list.replaceChildren();
+  if (!networkId) {
+    list.append(el('p', { className: 'hint' }, 'Legen Sie zuerst einen Familienstammbaum an.'));
+    return;
+  }
+  const result = await callAccessFunction({ action: 'list', network_id: networkId });
+  for (const member of result.members) {
+    const role = el('select', {},
+      el('option', { value: 'viewer' }, 'Lesen'),
+      el('option', { value: 'editor' }, 'Bearbeiten'),
+      el('option', { value: 'owner' }, 'Verwalten'));
+    role.value = member.role;
+    const row = el('div', { className: 'member-row' },
+      el('span', { className: 'member-email' }, member.email || member.user_id),
+      role,
+      el('button', { type: 'button', title: 'Rolle speichern', onclick: async () => {
+        try {
+          await callAccessFunction({ action: 'set-role', network_id: networkId, user_id: member.user_id, role: role.value });
+          toast('Rolle aktualisiert');
+        } catch (err) { toast('Fehler: ' + err.message, 5000); }
+      } }, 'Speichern'),
+      el('button', { type: 'button', className: 'danger', title: 'Zugang entfernen', onclick: async () => {
+        if (!confirm(`Zugang für ${member.email || member.user_id} entfernen?`)) return;
+        try {
+          await callAccessFunction({ action: 'remove', network_id: networkId, user_id: member.user_id });
+          await refreshAccessMembers();
+          toast('Zugang entfernt');
+        } catch (err) { toast('Fehler: ' + err.message, 5000); }
+      } }, 'Entfernen'));
+    list.append(row);
+  }
+  if (!result.members.length) list.append(el('p', { className: 'hint' }, 'Noch keine Mitglieder.'));
+}
+
+async function refreshRelationTypes() {
+  const networkId = $('#access-network').value;
+  const list = $('#relation-type-list');
+  list.replaceChildren();
+  if (!networkId) return;
+
+  const { data: relationTypes, error } = await authClient.from('network_relation_types')
+    .select('id, name, category, directed, is_system, sort_order')
+    .eq('network_id', networkId).order('sort_order').order('name');
+  if (error) throw error;
+  if (project.id === networkId) project.relationTypes = relationTypes;
+
+  const categoryLabels = {
+    parent_child: 'Elternteil → Kind',
+    current_marriage: 'Aktuelle Ehe',
+    former_marriage: 'Ehemalige Ehe',
+    other: 'Sonstige',
+  };
+  for (const relation of relationTypes) {
+    const details = el('span', { className: 'relation-type-description' },
+      `${categoryLabels[relation.category] || relation.category} · ${relation.directed ? 'gerichtet' : 'ungerichtet'}${relation.is_system ? ' · Standard' : ''}`);
+    const row = el('div', { className: 'relation-type-row' },
+      el('div', { className: 'relation-type-copy' }, el('strong', {}, relation.name), details));
+    if (!relation.is_system) {
+      row.append(el('button', { type: 'button', className: 'danger', onclick: async () => {
+        try {
+          const { count, error: countError } = await authClient.from('edges')
+            .select('id', { count: 'exact', head: true })
+            .eq('network_id', networkId).eq('relation_type', relation.name);
+          if (countError) throw countError;
+          if (count > 0) throw new Error('Der Typ wird noch von Beziehungen verwendet und kann deshalb nicht gelöscht werden.');
+          const { error: deleteError } = await authClient.from('network_relation_types')
+            .delete().eq('id', relation.id);
+          if (deleteError) throw deleteError;
+          await refreshRelationTypes();
+          buildFilters();
+          toast('Beziehungstyp gelöscht');
+        } catch (deleteError) {
+          $('#access-message').textContent = deleteError.message;
+        }
+      } }, 'Löschen'));
+    }
+    list.append(row);
+  }
+  if (!relationTypes.length) list.append(el('p', { className: 'hint' }, 'Noch keine Beziehungstypen definiert.'));
+}
+
+async function openAccessDialog() {
+  const options = [...$('#project').options].map(option => el('option', { value: option.value }, option.textContent));
+  $('#access-network').replaceChildren(...options);
+  $('#access-dialog').showModal();
+  $('#access-message').textContent = '';
+  await Promise.all([
+    refreshAccessMembers().catch(err => { $('#access-message').textContent = 'Zugriffsliste konnte nicht geladen werden: ' + err.message; }),
+    refreshRelationTypes().catch(err => { $('#access-message').textContent = 'Beziehungstypen konnten nicht geladen werden: ' + err.message; }),
+  ]);
+}
+
+async function createFamilyNetwork() {
+  const name = prompt('Name des Familienstammbaums:', 'Meine Familie');
+  if (!name?.trim()) return;
+  const { data: userData, error: userError } = await authClient.auth.getUser();
+  if (userError) throw userError;
+  const { data: network, error } = await authClient.from('networks').insert({
+    name: name.trim(), network_type: 'family', created_by: userData.user.id,
+  }).select('id').single();
+  if (error) throw error;
+  const { error: memberError } = await authClient.from('network_members').insert({
+    network_id: network.id, user_id: userData.user.id, role: 'owner',
+  });
+  if (memberError) throw memberError;
+  await loadProjects();
+  await openAccessDialog();
+}
+
+// ---------- Init ----------
+$('#layout').addEventListener('change', () => {
+  buildFilters();
+  runLayout();
+});
+$('#search').addEventListener('input', e => search(e.target.value, false));
+$('#search').addEventListener('keydown', e => { if (e.key === 'Enter') search(e.target.value, true); });
+$('#btn-fit').addEventListener('click', () => {
+  if ($('#layout').value === 'organic') organicGraph.zoomToFit(600, 60);
+  else cy.animate({ fit: { eles: cy.elements(':visible'), padding: 50 }, duration: 600 });
+});
+$('#btn-png').addEventListener('click', () => {
+  if ($('#layout').value === 'organic') download(`${project.name}.png`, $('#organic-graph canvas').toDataURL('image/png'));
+  else download(`${project.name}.png`, cy.png({ full: true, scale: 2, bg: '#141821' }));
+});
+$('#btn-json').addEventListener('click', async () => {
+  const graph = await api('GET', `/api/projects/${project.id}/graph`);
+  const url = URL.createObjectURL(new Blob([JSON.stringify(graph, null, 2)], { type: 'application/json' }));
+  download(`${project.name}.json`, url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+$('#btn-excel').addEventListener('click', openExcelDialog);
+$('#btn-close-excel').addEventListener('click', () => $('#excel-dialog').close());
+$('#btn-excel-export').addEventListener('click', async () => {
+  try { await exportFamilyWorkbook(); }
+  catch (error) { $('#excel-message').textContent = 'Export fehlgeschlagen: ' + error.message; }
+});
+$('#excel-file').addEventListener('change', () => {
+  pendingExcelImport = null;
+  $('#btn-preview-import').disabled = !$('#excel-file').files?.length;
+  $('#btn-confirm-import').disabled = true;
+  $('#excel-message').textContent = '';
+});
+$('#btn-preview-import').addEventListener('click', async () => {
+  try {
+    pendingExcelImport = await previewFamilyWorkbook($('#excel-file').files[0]);
+    $('#btn-confirm-import').disabled = false;
+    const preview = pendingExcelImport;
+    $('#excel-message').textContent = `Prüfung erfolgreich: ${preview.persons.length} Personen, ${preview.relations.length} Beziehungen in A–D. ${preview.estimatedDates} Datumsangaben sind als geschätzt markiert. Spalten E–H werden ignoriert. Vorhandene Datensätze werden ergänzt/aktualisiert, nichts wird gelöscht.`;
+  } catch (error) {
+    pendingExcelImport = null;
+    $('#btn-confirm-import').disabled = true;
+    $('#excel-message').textContent = 'Excel-Datei nicht importierbar: ' + error.message;
+  }
+});
+$('#btn-confirm-import').addEventListener('click', async () => {
+  if (!pendingExcelImport) return;
+  $('#btn-confirm-import').disabled = true;
+  $('#excel-message').textContent = 'Import läuft …';
+  try {
+    await importFamilyWorkbook(pendingExcelImport);
+    $('#excel-dialog').close();
+    await loadProjects();
+    toast('Excel-Import abgeschlossen');
+  } catch (error) {
+    $('#excel-message').textContent = 'Import fehlgeschlagen: ' + error.message;
+    $('#btn-confirm-import').disabled = false;
+  }
+});
+$('#btn-admin').addEventListener('click', openAccessDialog);
+$('#btn-close-access').addEventListener('click', () => $('#access-dialog').close());
+$('#access-network').addEventListener('change', () => {
+  refreshAccessMembers().catch(err => { $('#access-message').textContent = err.message; });
+  refreshRelationTypes().catch(err => { $('#access-message').textContent = err.message; });
+});
+$('#relation-type-category').addEventListener('change', () => {
+  $('#relation-type-directed').checked = $('#relation-type-category').value === 'parent_child';
+});
+$('#relation-type-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const name = $('#relation-type-name').value.trim();
+  const networkId = $('#access-network').value;
+  if (!name || !networkId) return;
+  $('#access-message').textContent = '';
+  try {
+    const { error } = await authClient.from('network_relation_types').insert({
+      network_id: networkId,
+      name,
+      category: $('#relation-type-category').value,
+      directed: $('#relation-type-directed').checked,
+      is_system: false,
+      sort_order: 100,
+    });
+    if (error) throw error;
+    $('#relation-type-name').value = '';
+    await refreshRelationTypes();
+    toast('Beziehungstyp hinzugefügt');
+  } catch (error) {
+    $('#access-message').textContent = 'Beziehungstyp konnte nicht hinzugefügt werden: ' + error.message;
+  }
+});
+$('#btn-create-network').addEventListener('click', () => {
+  createFamilyNetwork().catch(err => toast('Netzwerk konnte nicht erstellt werden: ' + err.message, 5000));
+});
+$('#access-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const message = $('#access-message');
+  try {
+    await callAccessFunction({
+      action: 'invite',
+      network_id: $('#access-network').value,
+      email: $('#access-email').value.trim(),
+      role: $('#access-role').value,
+      redirect_to: window.location.href.split('#')[0],
+    });
+    $('#access-email').value = '';
+    message.textContent = 'Einladung oder Netzwerkzugang wurde eingerichtet.';
+    await refreshAccessMembers();
+  } catch (err) { message.textContent = 'Fehler: ' + err.message; }
+});
+$('#btn-cancel-relation').addEventListener('click', () => {
+  $('#relation-dialog').close();
+  exitConnectMode();
+});
+$('#relation-dialog').addEventListener('cancel', exitConnectMode);
+$('#btn-confirm-relation').addEventListener('click', createConnectedEdge);
+
+const authClient = window.networkSupabase;
+if (window.isNetworkDemoMode) {
+  $('#auth-screen').hidden = true;
+  $('#app-header').hidden = false;
+  $('#app-main').hidden = false;
+  $('#signed-in-user').textContent = 'Beispielmodus';
+  $('#btn-logout').hidden = true;
+  $('#demo-label').hidden = false;
+  loadProjects().catch(err => toast('Demo konnte nicht geladen werden: ' + err.message, 0));
+} else if (!authClient) {
+  $('#login-form').hidden = true;
+  $('#setup-message').hidden = false;
+} else {
+  let activeUserId = null;
+  const syncSession = async session => {
+    const user = session?.user || null;
+    if ((user?.id || null) === activeUserId) return;
+    activeUserId = user?.id || null;
+    $('#auth-screen').hidden = Boolean(user);
+    $('#app-header').hidden = !user;
+    $('#app-main').hidden = !user;
+    $('#signed-in-user').textContent = user?.email || '';
+    if (user) {
+      try {
+        await refreshAdminControls(user.id);
+        await loadProjects();
+      }
+      catch (err) { toast('Fehler beim Laden: ' + err.message, 0); }
+    } else if (cy) {
+      cy.destroy();
+      cy = null;
+      $('#btn-admin').hidden = true;
+      $('#btn-create-network').hidden = true;
+    }
+  };
+
+  const clearAuthCallbackFromUrl = () => {
+    const url = new URL(window.location.href);
+    ['code', 'token_hash', 'type', 'error', 'error_description'].forEach(key => url.searchParams.delete(key));
+    const hash = new URLSearchParams(url.hash.slice(1));
+    const hadTokens = hash.has('access_token') || hash.has('refresh_token');
+    if (hadTokens || hash.has('error') || hash.has('error_description')) url.hash = '';
+    window.history.replaceState({}, document.title, `${url.pathname}${url.search}${url.hash}`);
+  };
+
+  const resolveAuthCallback = async () => {
+    const url = new URL(window.location.href);
+    const hash = new URLSearchParams(url.hash.slice(1));
+    const callbackError = url.searchParams.get('error_description')
+      || url.searchParams.get('error')
+      || hash.get('error_description')
+      || hash.get('error');
+    if (callbackError) {
+      clearAuthCallbackFromUrl();
+      throw new Error(callbackError);
+    }
+
+    let response;
+    if (url.searchParams.has('token_hash')) {
+      const type = url.searchParams.get('type');
+      if (!type) throw new Error('Der Anmeldelink enthält keinen Link-Typ. Fordere bitte einen neuen Link an.');
+      response = await authClient.auth.verifyOtp({
+        token_hash: url.searchParams.get('token_hash'),
+        type,
+      });
+    } else if (url.searchParams.has('code')) {
+      response = await authClient.auth.exchangeCodeForSession(url.searchParams.get('code'));
+    } else if (hash.has('access_token') && hash.has('refresh_token')) {
+      response = await authClient.auth.setSession({
+        access_token: hash.get('access_token'),
+        refresh_token: hash.get('refresh_token'),
+      });
+    } else {
+      return null;
+    }
+
+    clearAuthCallbackFromUrl();
+    if (response.error) throw response.error;
+    return response.data.session;
+  };
+
+  $('#login-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const message = $('#auth-message');
+    message.textContent = 'Anmeldelink wird angefordert …';
+    try {
+      const { error } = await authClient.auth.signInWithOtp({
+        email: $('#login-email').value.trim(),
+        options: { shouldCreateUser: false, emailRedirectTo: window.location.origin + window.location.pathname },
+      });
+      message.textContent = error ? error.message : 'Falls die Adresse eingeladen ist, erhalten Sie einen Anmeldelink.';
+    } catch (error) {
+      message.textContent = error.message || 'Anmeldelink konnte nicht angefordert werden.';
+    }
+  });
+  $('#btn-logout').addEventListener('click', async () => {
+    const { error } = await authClient.auth.signOut();
+    if (error) toast('Abmelden fehlgeschlagen: ' + error.message, 5000);
+  });
+  authClient.auth.onAuthStateChange((_event, session) => {
+    void syncSession(session);
+  });
+  (async () => {
+    try {
+      const callbackSession = await resolveAuthCallback();
+      const session = callbackSession || (await authClient.auth.getSession()).data.session;
+      await syncSession(session);
+    } catch (error) {
+      $('#auth-message').textContent = 'Anmeldung fehlgeschlagen: ' + error.message;
+    }
+  })();
+}
