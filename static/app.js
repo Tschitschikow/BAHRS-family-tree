@@ -67,7 +67,7 @@ let organicGraph = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
 let tableSort = { key: 'family_name', direction: 1 };
-const organicSettings = { repulsion: 1200, distance: 300, marriageStrength: 90 };
+const organicSettings = { repulsion: 2100, distance: 410, marriageStrength: 80 };
 const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
 let pendingExcelImport = null;
 const hidden = { types: new Set(), edgeTypes: new Set(), props: {} };
@@ -358,7 +358,7 @@ function drawFamilyNodeText(context, node, data) {
   detailLines.forEach(line => { context.fillText(line, node.x, textY); textY += detailHeight; });
 }
 
-function fitOrganicGraph(duration = 600, matches = () => true) {
+function fitOrganicGraph(matches = () => true) {
   const nodes = organicGraph.graphData().nodes.filter(matches);
   if (!nodes.length) return;
   const bounds = nodes.reduce((result, node) => {
@@ -372,7 +372,7 @@ function fitOrganicGraph(duration = 600, matches = () => true) {
   const width = Math.max(1, organicGraph.width() - 80);
   const height = Math.max(1, organicGraph.height() - 80);
   const zoom = Math.min(2.5, width / (bounds.maxX - bounds.minX), height / (bounds.maxY - bounds.minY));
-  organicGraph.centerAt((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2, duration).zoom(zoom, duration);
+  organicGraph.centerAt((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2).zoom(zoom);
 }
 
 function applyOrganicForces() {
@@ -449,8 +449,10 @@ function startOrganicLayout(fit = true) {
       .onNodeDragEnd(node => { node.fx = null; node.fy = null; })
       .cooldownTicks(220)
       .onEngineStop(() => {
-        if (organicNeedsFit && !organicInteracted && organicGraph.graphData().nodes.length) {
-          fitOrganicGraph();
+        if (!organicInteracted && organicGraph.graphData().nodes.length) {
+          const matches = organicGraph.graphData().nodes.filter(node => node.element.hasClass('match'));
+          if ($('#search').value.trim() && matches.length) fitOrganicGraph(node => node.element.hasClass('match'));
+          else if (organicNeedsFit) fitOrganicGraph();
         }
         organicNeedsFit = false;
       });
@@ -521,8 +523,11 @@ function tableValue(node, key) {
 
 function nodeMatchesSearch(node, term) {
   const value = term.toLocaleLowerCase('de-DE');
-  return node.data('label').toLocaleLowerCase('de-DE').includes(value)
-    || Object.values(node.data('props')).some(item => String(item ?? '').toLocaleLowerCase('de-DE').includes(value));
+  const data = node.data();
+  const displayed = $('#layout').value === 'table'
+    ? tableColumns().map(column => tableValue(node, column.key))
+    : [data.displayName, ...(data.displayDetails || [])];
+  return displayed.some(item => String(item ?? '').toLocaleLowerCase('de-DE').includes(value));
 }
 
 function renderPersonTable() {
@@ -894,6 +899,12 @@ function applyFilters() {
 }
 
 // ---------- Hervorhebung & Suche ----------
+function redrawOrganicGraph() {
+  if ($('#layout').value !== 'organic' || !organicGraph) return;
+  const center = organicGraph.centerAt();
+  if (center) organicGraph.centerAt(center.x, center.y);
+}
+
 function highlight(ele) {
   cy.batch(() => {
     cy.elements().removeClass('faded showlabel');
@@ -902,6 +913,7 @@ function highlight(ele) {
     cy.elements().not(hood).addClass('faded');
     hood.edges().addClass('showlabel');
   });
+  redrawOrganicGraph();
 }
 
 function search(term, zoom) {
@@ -917,6 +929,7 @@ function search(term, zoom) {
     cy.elements().addClass('faded');
     hits.removeClass('faded').addClass('match');
   });
+  redrawOrganicGraph();
   if ($('#layout').value === 'table') {
     renderPersonTable();
     return;
@@ -924,7 +937,8 @@ function search(term, zoom) {
   if (hits.length && $('#layout').value === 'organic' && organicGraph) {
     const ids = new Set(hits.map(node => node.id()));
     organicNeedsFit = false;
-    fitOrganicGraph(250, node => ids.has(node.id));
+    organicInteracted = false;
+    fitOrganicGraph(node => ids.has(node.id));
   } else if (zoom && hits.length) cy.animate({ fit: { eles: hits, padding: 120 }, duration: 600, easing: 'ease-in-out-cubic' });
 }
 
@@ -944,6 +958,7 @@ function bindEvents() {
   cy.on('tap', evt => {
     if (evt.target !== cy) return;
     if (connectMode) { exitConnectMode(); toast('Verbindungsmodus beendet'); }
+    cy.elements().unselect();
     highlight(null);
     cy.nodes().removeClass('match');
     showEmptyPanel();
