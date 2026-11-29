@@ -928,6 +928,7 @@ function search(term, zoom) {
   cy.batch(() => {
     cy.elements().addClass('faded');
     hits.removeClass('faded').addClass('match');
+    hits.edgesWith(hits).not('.hidden').removeClass('faded');
   });
   redrawOrganicGraph();
   if ($('#layout').value === 'table') {
