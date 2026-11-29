@@ -2,7 +2,7 @@
 
 // ---------- Konfiguration je Anwendungsfall ----------
 const ATTITUDE_COLORS = { 'unterstützend': '#2e9e5b', 'neutral': '#e0a800', 'kritisch': '#d64545' };
-const GENDER_COLORS = { m: '#b8d9ef', f: '#f4c4d2', w: '#f4c4d2' };
+const GENDER_COLORS = { m: '#8ec7e8', f: '#ed9db1', w: '#ed9db1' };
 const PALETTE = ['#5b8def', '#e07b39', '#a05bd5', '#17a2b8', '#8d6e63', '#2e9e5b', '#d64545'];
 
 const KINDS = {
@@ -67,6 +67,7 @@ let organicGraph = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
 let tableSort = { key: 'family_name', direction: 1 };
+const organicSettings = { repulsion: 1200, distance: 300, marriageStrength: 90 };
 const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
 let pendingExcelImport = null;
 const hidden = { types: new Set(), edgeTypes: new Set(), props: {} };
@@ -118,7 +119,7 @@ function nodeData(n) {
   const givenName = String(n.props.given_name || '').trim();
   const maidenName = String(n.props.maiden_name || '').trim().toLocaleUpperCase('de-DE');
   const displayName = project.kind === 'family'
-    ? `${familyName}${givenName ? ` ${givenName}` : ''}${n.props.sex === 'f' && maidenName ? `, geb. ${maidenName}` : ''}`.trim() || n.label
+    ? `${familyName}${givenName ? ` ${givenName}` : ''}${maidenName ? `, geb. ${maidenName}` : ''}`.trim() || n.label
     : n.label;
   const displayDetails = [];
   const formatDate = value => {
@@ -311,6 +312,81 @@ function stopForceSimulation() {
   forceDragHandlers = null;
 }
 
+function drawFamilyNodeText(context, node, data) {
+  const wrap = (text, width) => {
+    const lines = [];
+    let line = '';
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+      let part = word;
+      while (part && context.measureText(part).width > width) {
+        let length = part.length;
+        while (length > 1 && context.measureText(part.slice(0, length)).width > width) length--;
+        if (line) { lines.push(line); line = ''; }
+        lines.push(part.slice(0, length));
+        part = part.slice(length);
+      }
+      if (!part) continue;
+      const candidate = line ? `${line} ${part}` : part;
+      if (line && context.measureText(candidate).width > width) { lines.push(line); line = part; }
+      else line = candidate;
+    }
+    if (line) lines.push(line);
+    return lines;
+  };
+  let nameSize = 15;
+  let nameLines, detailLines, lineHeight, detailHeight, totalHeight;
+  do {
+    const detailSize = nameSize * 0.76;
+    context.font = `700 ${nameSize}px "Segoe UI", sans-serif`;
+    nameLines = wrap(data.displayName, 126);
+    context.font = `400 ${detailSize}px "Segoe UI", sans-serif`;
+    detailLines = data.displayDetails.flatMap(detail => wrap(detail, 126));
+    lineHeight = nameSize * 1.18;
+    detailHeight = detailSize * 1.25;
+    totalHeight = nameLines.length * lineHeight + (detailLines.length ? 7 + detailLines.length * detailHeight : 0);
+    if (totalHeight <= 126 || nameSize <= 3) break;
+    nameSize -= 0.5;
+  } while (true);
+  let textY = node.y - totalHeight / 2;
+  context.textAlign = 'center';
+  context.textBaseline = 'top';
+  context.fillStyle = '#202b36';
+  context.font = `700 ${nameSize}px "Segoe UI", sans-serif`;
+  nameLines.forEach(line => { context.fillText(line, node.x, textY); textY += lineHeight; });
+  if (detailLines.length) textY += 7;
+  context.font = `400 ${nameSize * 0.76}px "Segoe UI", sans-serif`;
+  detailLines.forEach(line => { context.fillText(line, node.x, textY); textY += detailHeight; });
+}
+
+function fitOrganicGraph(duration = 600, matches = () => true) {
+  const nodes = organicGraph.graphData().nodes.filter(matches);
+  if (!nodes.length) return;
+  const bounds = nodes.reduce((result, node) => {
+    const radius = node.element.data('networkKind') === 'family' ? 90 : 11;
+    result.minX = Math.min(result.minX, node.x - radius);
+    result.maxX = Math.max(result.maxX, node.x + radius);
+    result.minY = Math.min(result.minY, node.y - radius);
+    result.maxY = Math.max(result.maxY, node.y + radius);
+    return result;
+  }, { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity });
+  const width = Math.max(1, organicGraph.width() - 80);
+  const height = Math.max(1, organicGraph.height() - 80);
+  const zoom = Math.min(2.5, width / (bounds.maxX - bounds.minX), height / (bounds.maxY - bounds.minY));
+  organicGraph.centerAt((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2, duration).zoom(zoom, duration);
+}
+
+function applyOrganicForces() {
+  if (!organicGraph || !window.d3) return;
+  const family = project.kind === 'family';
+  organicGraph.d3Force('charge').strength(family ? -organicSettings.repulsion : -180);
+  organicGraph.d3Force('link').distance(link => {
+    if (!family) return 95;
+    return link.element.data('category') === 'current_marriage' ? Math.max(210, organicSettings.distance * 0.72) : organicSettings.distance;
+  }).strength(link => !link.physical ? 0 : family && link.element.data('category') === 'current_marriage' ? organicSettings.marriageStrength / 100 : 0.45);
+  organicGraph.d3Force('collide', window.d3.forceCollide(node => node.element.data('networkKind') === 'family' ? 105 : 28).strength(0.9).iterations(2));
+  organicGraph.d3ReheatSimulation();
+}
+
 function startOrganicLayout(fit = true) {
   if (!organicGraph) {
     organicGraph = ForceGraph()($('#organic-graph'))
@@ -318,17 +394,21 @@ function startOrganicLayout(fit = true) {
       .nodeLabel(node => escapeHtml(node.element.data('displayName')))
       .nodeCanvasObject((node, context, scale) => {
         const data = node.element.data();
+        const family = data.networkKind === 'family';
+        const radius = family ? 90 : 8;
         const faded = node.element.hasClass('faded');
         const selected = node.element.selected() || node.element.hasClass('match') || node.element.hasClass('connect-source');
         context.globalAlpha = faded ? 0.15 : 1;
         context.beginPath();
-        context.arc(node.x, node.y, 8, 0, 2 * Math.PI);
+        context.arc(node.x, node.y, radius, 0, 2 * Math.PI);
         context.fillStyle = data.color;
         context.fill();
         context.strokeStyle = selected ? '#ffd54f' : data.deceased === 'yes' ? '#303744' : '#f2f4f6';
         context.lineWidth = selected ? 2.5 : 1.5;
         context.stroke();
-        if (scale > 0.85 || (organicGraph.graphData().nodes.length <= 40 && scale > 0.4)) {
+        if (family) {
+          drawFamilyNodeText(context, node, data);
+        } else if (scale > 0.85 || (organicGraph.graphData().nodes.length <= 40 && scale > 0.4)) {
           const fontSize = Math.max(10, Math.min(15, 12 / scale));
           context.font = `600 ${fontSize}px "Segoe UI", sans-serif`;
           context.textAlign = 'center';
@@ -353,7 +433,7 @@ function startOrganicLayout(fit = true) {
       .nodePointerAreaPaint((node, color, context) => {
         context.fillStyle = color;
         context.beginPath();
-        context.arc(node.x, node.y, 11, 0, 2 * Math.PI);
+        context.arc(node.x, node.y, node.element.data('networkKind') === 'family' ? 90 : 11, 0, 2 * Math.PI);
         context.fill();
       })
       .linkColor(link => link.element.hasClass('faded') ? '#47505c44' : link.element.data('color'))
@@ -370,7 +450,7 @@ function startOrganicLayout(fit = true) {
       .cooldownTicks(220)
       .onEngineStop(() => {
         if (organicNeedsFit && !organicInteracted && organicGraph.graphData().nodes.length) {
-          organicGraph.zoomToFit(600, 60);
+          fitOrganicGraph();
         }
         organicNeedsFit = false;
       });
@@ -403,11 +483,7 @@ function startOrganicLayout(fit = true) {
   organicNeedsFit = fit;
   organicInteracted = false;
   organicGraph.graphData({ nodes, links });
-  organicGraph.d3Force('charge').strength(-180);
-  organicGraph.d3Force('link').distance(link => ['current_marriage', 'former_marriage'].includes(link.element.data('category')) ? 55 : 95)
-    .strength(link => link.physical ? 0.45 : 0);
-  organicGraph.d3Force('collide', window.d3.forceCollide(28).strength(0.9).iterations(2));
-  organicGraph.d3ReheatSimulation();
+  applyOrganicForces();
 }
 
 function tableColumns() {
@@ -756,6 +832,23 @@ function buildFilters() {
   }
   if (project.kind === 'stakeholder') legend.append(el('p', { className: 'hint' }, 'Knotengröße = Einfluss'));
   f.append(legend);
+  if (project.kind === 'family' && $('#layout').value === 'organic') {
+    const controls = el('section', { className: 'force-controls' }, el('h3', {}, 'Kräfte'));
+    const addSlider = (title, key, min, max, step) => {
+      const value = el('span', { className: 'count' }, String(organicSettings[key]));
+      const slider = el('input', { type: 'range', min, max, step, value: organicSettings[key], 'aria-label': title });
+      slider.addEventListener('input', () => {
+        organicSettings[key] = Number(slider.value);
+        value.textContent = slider.value;
+        applyOrganicForces();
+      });
+      controls.append(el('label', { className: 'force-setting' }, el('span', {}, title), slider, value));
+    };
+    addSlider('Abstoßung', 'repulsion', 200, 4000, 100);
+    addSlider('Verbindungsabstand', 'distance', 220, 600, 10);
+    addSlider('Ehe-Anziehung', 'marriageStrength', 10, 150, 5);
+    f.append(controls);
+  }
   if (project.kind === 'family' && $('#layout').value === 'fcose') {
     const controls = el('section', { className: 'force-controls' }, el('h3', {}, 'Kräfte'));
     const addSlider = (title, key, min, max, step) => {
@@ -830,7 +923,7 @@ function search(term, zoom) {
     if (hits.length === 1) {
       const match = organicGraph.graphData().nodes.find(node => ids.has(node.id));
       if (match) organicGraph.centerAt(match.x, match.y, 600).zoom(2.5, 600);
-    } else organicGraph.zoomToFit(600, 80, node => ids.has(node.id));
+    } else fitOrganicGraph(600, node => ids.has(node.id));
   } else if (zoom && hits.length) cy.animate({ fit: { eles: hits, padding: 120 }, duration: 600, easing: 'ease-in-out-cubic' });
 }
 
@@ -1707,7 +1800,7 @@ $('#layout').addEventListener('change', () => {
 $('#search').addEventListener('input', e => search(e.target.value, false));
 $('#search').addEventListener('keydown', e => { if (e.key === 'Enter') search(e.target.value, true); });
 $('#btn-fit').addEventListener('click', () => {
-  if ($('#layout').value === 'organic') organicGraph.zoomToFit(600, 60);
+  if ($('#layout').value === 'organic') fitOrganicGraph();
   else cy.animate({ fit: { eles: cy.elements(':visible'), padding: 50 }, duration: 600 });
 });
 $('#btn-png').addEventListener('click', () => {
