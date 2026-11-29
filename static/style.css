@@ -99,6 +99,9 @@ input[type=range] { width: 100%; padding: 0; }
 .force-setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; margin: 8px 0 12px; }
 .force-setting > span:first-child { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
 .force-setting input[type=range] { width: 100%; padding: 0; }
+.organic-force-setting { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.organic-force-setting input[type=range] { margin: 0; }
+.force-scale { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
 .person-properties { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
 .person-properties > h3, .person-properties > .full-width { grid-column: 1 / -1; }
 .person-properties .field { min-width: 0; }

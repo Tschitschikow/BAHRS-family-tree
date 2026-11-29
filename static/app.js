@@ -734,7 +734,7 @@ function runLayout({ fit = true } = {}) {
   const isTable = name === 'table';
   $('#btn-fit').hidden = isTable;
   $('#btn-png').hidden = isTable;
-  $('#search').placeholder = isTable ? 'Tabelle filtern …' : 'Suchen … (Enter = hinzoomen)';
+  $('#search').placeholder = isTable ? 'Tabelle filtern …' : 'Suchen …';
   if (isTable) {
     if (organicGraph) organicGraph.pauseAnimation();
     $('#cy').hidden = true;
@@ -754,6 +754,7 @@ function runLayout({ fit = true } = {}) {
     $('#organic-graph').hidden = false;
     $('#person-table-view').hidden = true;
     startOrganicLayout(fit);
+    if ($('#search').value.trim()) search($('#search').value, false);
     return;
   }
   if (organicGraph) organicGraph.pauseAnimation();
@@ -834,19 +835,19 @@ function buildFilters() {
   f.append(legend);
   if (project.kind === 'family' && $('#layout').value === 'organic') {
     const controls = el('section', { className: 'force-controls' }, el('h3', {}, 'Kräfte'));
-    const addSlider = (title, key, min, max, step) => {
-      const value = el('span', { className: 'count' }, String(organicSettings[key]));
+    const addSlider = (title, key, min, max, step, lowLabel, highLabel) => {
       const slider = el('input', { type: 'range', min, max, step, value: organicSettings[key], 'aria-label': title });
       slider.addEventListener('input', () => {
         organicSettings[key] = Number(slider.value);
-        value.textContent = slider.value;
         applyOrganicForces();
       });
-      controls.append(el('label', { className: 'force-setting' }, el('span', {}, title), slider, value));
+      controls.append(el('label', { className: 'force-setting organic-force-setting' },
+        el('span', {}, title), slider,
+        el('span', { className: 'force-scale', 'aria-hidden': 'true' }, el('span', {}, lowLabel), el('span', {}, highLabel))));
     };
-    addSlider('Abstoßung', 'repulsion', 200, 4000, 100);
-    addSlider('Verbindungsabstand', 'distance', 220, 600, 10);
-    addSlider('Ehe-Anziehung', 'marriageStrength', 10, 150, 5);
+    addSlider('Abstoßung', 'repulsion', 200, 4000, 100, 'leicht', 'stark');
+    addSlider('Verbindungsabstand', 'distance', 220, 600, 10, 'nah', 'fern');
+    addSlider('Ehe-Anziehung', 'marriageStrength', 10, 150, 5, 'schwächer', 'stärker');
     f.append(controls);
   }
   if (project.kind === 'family' && $('#layout').value === 'fcose') {
@@ -886,8 +887,10 @@ function applyFilters() {
     });
     cy.edges().forEach(e => e.toggleClass('hidden', hidden.edgeTypes.has(e.data('type'))));
   });
-  if ($('#layout').value === 'organic') startOrganicLayout(false);
-  else if ($('#layout').value === 'table') renderPersonTable();
+  if ($('#layout').value === 'organic') {
+    startOrganicLayout(false);
+    if ($('#search').value.trim()) search($('#search').value, false);
+  } else if ($('#layout').value === 'table') renderPersonTable();
 }
 
 // ---------- Hervorhebung & Suche ----------
@@ -909,7 +912,7 @@ function search(term, zoom) {
     if ($('#layout').value === 'table') renderPersonTable();
     return;
   }
-  const hits = cy.nodes().filter(n => nodeMatchesSearch(n, t));
+  const hits = cy.nodes().not('.hidden').filter(n => nodeMatchesSearch(n, t));
   cy.batch(() => {
     cy.elements().addClass('faded');
     hits.removeClass('faded').addClass('match');
@@ -918,12 +921,10 @@ function search(term, zoom) {
     renderPersonTable();
     return;
   }
-  if (zoom && hits.length && $('#layout').value === 'organic') {
+  if (hits.length && $('#layout').value === 'organic' && organicGraph) {
     const ids = new Set(hits.map(node => node.id()));
-    if (hits.length === 1) {
-      const match = organicGraph.graphData().nodes.find(node => ids.has(node.id));
-      if (match) organicGraph.centerAt(match.x, match.y, 600).zoom(2.5, 600);
-    } else fitOrganicGraph(600, node => ids.has(node.id));
+    organicNeedsFit = false;
+    fitOrganicGraph(250, node => ids.has(node.id));
   } else if (zoom && hits.length) cy.animate({ fit: { eles: hits, padding: 120 }, duration: 600, easing: 'ease-in-out-cubic' });
 }
 
