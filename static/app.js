@@ -67,7 +67,7 @@ let organicGraph = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
 let tableSort = { key: 'family_name', direction: 1 };
-const organicSettings = { repulsion: 2100, distance: 410, marriageStrength: 80 };
+const organicSettings = { repulsion: 4000, distance: 600, marriageStrength: 115 };
 const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
 let pendingExcelImport = null;
 const hidden = { types: new Set(), edgeTypes: new Set(), props: {} };
@@ -381,9 +381,9 @@ function applyOrganicForces() {
   organicGraph.d3Force('charge').strength(family ? -organicSettings.repulsion : -180);
   organicGraph.d3Force('link').distance(link => {
     if (!family) return 95;
-    return link.element.data('category') === 'current_marriage' ? Math.max(210, organicSettings.distance * 0.72) : organicSettings.distance;
+    return link.element.data('category') === 'current_marriage' ? 190 : organicSettings.distance;
   }).strength(link => !link.physical ? 0 : family && link.element.data('category') === 'current_marriage' ? organicSettings.marriageStrength / 100 : 0.45);
-  organicGraph.d3Force('collide', window.d3.forceCollide(node => node.element.data('networkKind') === 'family' ? 105 : 28).strength(0.9).iterations(2));
+  organicGraph.d3Force('collide', window.d3.forceCollide(node => node.element.data('networkKind') === 'family' ? 98 : 28).strength(0.9).iterations(2));
   organicGraph.d3ReheatSimulation();
 }
 
@@ -850,9 +850,9 @@ function buildFilters() {
         el('span', {}, title), slider,
         el('span', { className: 'force-scale', 'aria-hidden': 'true' }, el('span', {}, lowLabel), el('span', {}, highLabel))));
     };
-    addSlider('Abstoßung', 'repulsion', 200, 4000, 100, 'leicht', 'stark');
-    addSlider('Verbindungsabstand', 'distance', 220, 600, 10, 'nah', 'fern');
-    addSlider('Ehe-Anziehung', 'marriageStrength', 10, 150, 5, 'schwächer', 'stärker');
+    addSlider('Abstoßung', 'repulsion', 2000, 8000, 100, 'leicht', 'stark');
+    addSlider('Verbindungsabstand', 'distance', 400, 1200, 10, 'nah', 'fern');
+    addSlider('Ehe-Anziehung', 'marriageStrength', 30, 200, 5, 'schwächer', 'stärker');
     f.append(controls);
   }
   if (project.kind === 'family' && $('#layout').value === 'fcose') {
