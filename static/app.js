@@ -11,10 +11,11 @@ const KINDS = {
     layoutExcludeEdges: 'edge[category = "current_marriage"], edge[category = "former_marriage"]',
     defaultNodeType: 'Person',
     defaultEdgeType: 'ist Elternteil von',
-    undirected: ['ist verheiratet mit', 'ist geschieden von'],
+    undirected: ['ist verheiratet mit', 'ist geschieden von', 'ist Geschwister von'],
     edgeColors: {
       'ist Elternteil von': '#7d879c', 'ist Kind von': '#4f9d91',
       'ist verheiratet mit': '#e05a7e', 'ist geschieden von': '#9a7180',
+      'ist Geschwister von': '#b99755',
     },
     propTemplate: { Person: {
       id: '', display_name: '', family_name: '', given_name: '', sex: '', maiden_name: '',
@@ -64,6 +65,7 @@ let forceSimulation = null;
 let forceNodesById = new Map();
 let forceDragHandlers = null;
 let organicGraph = null;
+let hoveredOrganicNode = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
 let tableSort = { key: 'family_name', direction: 1 };
@@ -217,12 +219,20 @@ async function loadProjects() {
 function expandParentChildVisualEdges(edges) {
   const result = [];
   const known = new Set(edges.map(edge => `${edge.type}|${edge.source}|${edge.target}`));
+  const childrenByParent = new Map();
+  const knownSiblings = new Set(edges.filter(edge => edge.type === 'ist Geschwister von')
+    .map(edge => JSON.stringify([String(edge.source), String(edge.target)].sort())));
   for (const edge of edges) {
     result.push(edge);
     let reverseType;
     if (edge.type === 'ist Elternteil von') reverseType = 'ist Kind von';
     else if (edge.type === 'ist Kind von') reverseType = 'ist Elternteil von';
     else continue;
+
+    const parent = edge.type === 'ist Elternteil von' ? edge.source : edge.target;
+    const child = edge.type === 'ist Elternteil von' ? edge.target : edge.source;
+    if (!childrenByParent.has(parent)) childrenByParent.set(parent, new Set());
+    childrenByParent.get(parent).add(child);
 
     const source = edge.target;
     const target = edge.source;
@@ -239,7 +249,30 @@ function expandParentChildVisualEdges(edges) {
       derivedFrom: edge.id,
     });
   }
+  for (const children of childrenByParent.values()) {
+    const siblings = [...children];
+    for (let first = 0; first < siblings.length; first++) {
+      for (let second = first + 1; second < siblings.length; second++) {
+        const pair = [String(siblings[first]), String(siblings[second])].sort();
+        const key = JSON.stringify(pair);
+        if (pair[0] === pair[1] || knownSiblings.has(key)) continue;
+        knownSiblings.add(key);
+        result.push({ id: `siblings-${encodeURIComponent(key)}`, source: pair[0], target: pair[1], type: 'ist Geschwister von', props: {}, virtual: true });
+      }
+    }
+  }
   return result;
+}
+
+function refreshDerivedFamilyEdges() {
+  if (project.kind !== 'family') return;
+  const edges = cy.edges().filter(edge => !edge.data('virtual')).map(edge => ({
+    id: edge.data('dbId'), source: edge.source().data('dbId'), target: edge.target().data('dbId'),
+    type: edge.data('type'), props: edge.data('props'),
+  }));
+  cy.remove(cy.edges().filter(edge => edge.data('virtual')));
+  const derived = expandParentChildVisualEdges(edges).filter(edge => edge.virtual);
+  cy.add(derived.map(edge => ({ group: 'edges', data: edgeData(edge) })));
 }
 
 async function loadProject(pid) {
@@ -275,7 +308,7 @@ async function loadProject(pid) {
         group: 'nodes', data: nodeData(n),
         ...(project.kind === 'family' ? { position: startPositions[index] } : {}),
       })),
-      ...expandParentChildVisualEdges(graph.edges).map(e => ({ group: 'edges', data: edgeData(e) })),
+      ...(project.kind === 'family' ? expandParentChildVisualEdges(graph.edges) : graph.edges).map(e => ({ group: 'edges', data: edgeData(e) })),
     ],
     style: STYLE,
     minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12,
@@ -398,6 +431,12 @@ function startOrganicLayout(fit = true) {
         const radius = family ? 90 : 8;
         const faded = node.element.hasClass('faded');
         const selected = node.element.selected() || node.element.hasClass('match') || node.element.hasClass('connect-source');
+        context.save();
+        if (node === hoveredOrganicNode) {
+          context.translate(node.x, node.y);
+          context.scale(2, 2);
+          context.translate(-node.x, -node.y);
+        }
         context.globalAlpha = faded ? 0.15 : 1;
         context.beginPath();
         context.arc(node.x, node.y, radius, 0, 2 * Math.PI);
@@ -428,7 +467,7 @@ function startOrganicLayout(fit = true) {
             });
           }
         }
-        context.globalAlpha = 1;
+        context.restore();
       })
       .nodePointerAreaPaint((node, color, context) => {
         context.fillStyle = color;
@@ -440,8 +479,33 @@ function startOrganicLayout(fit = true) {
       .linkWidth(link => link.element.hasClass('showlabel') ? 1.6 : 0.8)
       .linkLineDash(link => link.element.data('lineStyle') === 'dashed' ? [4, 3] : null)
       .linkCurvature(link => link.element.data('curveDistance') ? 0.12 : 0)
-      .linkDirectionalArrowLength(link => link.element.data('arrow') === 'triangle' ? 5 : 0)
-      .linkDirectionalArrowRelPos(0.83)
+      .linkDirectionalArrowLength(link => link.element.data('arrow') === 'triangle' ? 12 : 0)
+      .linkDirectionalArrowRelPos(0.6)
+      .linkCanvasObjectMode(() => 'after')
+      .linkCanvasObject((link, context) => {
+        const source = link.source, target = link.target;
+        if (!Number.isFinite(source.x) || !Number.isFinite(target.x)) return;
+        const deltaX = target.x - source.x, deltaY = target.y - source.y;
+        if (!deltaX && !deltaY) return;
+        const curvature = link.element.data('curveDistance') ? 0.12 : 0;
+        const labelX = (source.x + target.x) / 2 - deltaY * curvature / 2;
+        const labelY = (source.y + target.y) / 2 + deltaX * curvature / 2;
+        let angle = Math.atan2(deltaY, deltaX);
+        if (angle > Math.PI / 2 || angle < -Math.PI / 2) angle += Math.PI;
+        context.save();
+        context.translate(labelX, labelY);
+        context.rotate(angle);
+        context.font = '10px "Segoe UI", sans-serif';
+        context.textAlign = 'center';
+        context.textBaseline = 'bottom';
+        context.lineWidth = 3;
+        context.strokeStyle = '#141821';
+        context.fillStyle = link.element.hasClass('faded') ? '#89949f66' : '#cfd6e4';
+        context.strokeText(link.element.data('type'), 0, -3);
+        context.fillText(link.element.data('type'), 0, -3);
+        context.restore();
+      })
+      .onNodeHover(node => { hoveredOrganicNode = node || null; })
       .onNodeClick(node => { organicInteracted = true; node.element.emit('tap'); })
       .onLinkClick(link => { organicInteracted = true; link.element.emit('tap'); })
       .onBackgroundClick(() => { organicInteracted = true; cy.emit('tap'); })
@@ -479,7 +543,7 @@ function startOrganicLayout(fit = true) {
     const key = link.element.data('category') === 'parent_child'
       ? `parent_child:${[link.source, link.target].sort().join('|')}`
       : String(link.element.data('dbId'));
-    link.physical = !physicalEdges.has(key);
+    link.physical = link.element.data('type') !== 'ist Geschwister von' && !physicalEdges.has(key);
     physicalEdges.add(key);
   });
   organicNeedsFit = fit;
@@ -828,16 +892,21 @@ function buildFilters() {
   const relationTypeEntries = project.relationTypes?.length
     ? project.relationTypes.map(relation => [relation.name, edgeCounts.get(relation.name) || 0])
     : [...edgeCounts.entries()];
+  if (project.kind === 'family' && !relationTypeEntries.some(([name]) => name === 'ist Geschwister von')) {
+    relationTypeEntries.push(['ist Geschwister von', edgeCounts.get('ist Geschwister von') || 0]);
+  }
   f.append(checkGroup('Beziehungstypen', relationTypeEntries, hidden.edgeTypes, edgeColor, true));
 
-  const legend = el('div', {}, el('h3', {}, 'Legende'));
-  for (const [name, color] of kind.legend) {
-    const sw = el('span', { className: 'swatch' });
-    sw.style.background = color;
-    legend.append(el('label', { className: 'check' }, sw, name));
+  if (project.kind !== 'family') {
+    const legend = el('div', {}, el('h3', {}, 'Legende'));
+    for (const [name, color] of kind.legend) {
+      const sw = el('span', { className: 'swatch' });
+      sw.style.background = color;
+      legend.append(el('label', { className: 'check' }, sw, name));
+    }
+    if (project.kind === 'stakeholder') legend.append(el('p', { className: 'hint' }, 'Knotengröße = Einfluss'));
+    f.append(legend);
   }
-  if (project.kind === 'stakeholder') legend.append(el('p', { className: 'hint' }, 'Knotengröße = Einfluss'));
-  f.append(legend);
   if (project.kind === 'family' && $('#layout').value === 'organic') {
     const controls = el('section', { className: 'force-controls' }, el('h3', {}, 'Kräfte'));
     const addSlider = (title, key, min, max, step, lowLabel, highLabel) => {
@@ -1136,7 +1205,7 @@ function showNodePanel(node, mode = 'view') {
     try {
       await api('DELETE', `/api/nodes/${d.dbId}`);
       node.animate({ style: { opacity: 0 }, duration: 300, complete: () => {
-        cy.remove(node); buildFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
+        cy.remove(node); refreshDerivedFamilyEdges(); buildFilters(); applyFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
       } });
     } catch (error) { toast('Löschen fehlgeschlagen: ' + error.message, 5000); }
   };
@@ -1202,16 +1271,18 @@ function showEdgePanel(edge, mode = 'view') {
     if (!confirm('Diese Beziehung wirklich löschen?')) return;
     try {
       await api('DELETE', `/api/edges/${d.dbId}`);
-      cy.remove(edge); buildFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
+      cy.remove(edge); refreshDerivedFamilyEdges(); buildFilters(); applyFilters(); highlight(null); showEmptyPanel(); runLayout({ fit: false });
     } catch (error) { toast('Löschen fehlgeschlagen: ' + error.message, 5000); }
   };
 
   if (d.virtual) {
     $('#panel').replaceChildren(
-      el('h2', {}, 'Abgeleitete Gegenrichtung'),
+      el('h2', {}, d.type === 'ist Geschwister von' ? 'Abgeleitete Geschwisterbeziehung' : 'Abgeleitete Gegenrichtung'),
       el('p', { className: 'hint' }, `${source} → ${target}`),
       readOnlyProperties({ relationship_type: d.type, ...editableProperties }),
-      el('p', { className: 'hint' }, 'Dieser Gegenpfeil wird aus der gespeicherten Eltern-/Kindbeziehung abgeleitet. Die Filter können beide Richtungen unabhängig ein- und ausblenden.'),
+      el('p', { className: 'hint' }, d.type === 'ist Geschwister von'
+        ? 'Diese Beziehung wird aus einem gemeinsamen Elternteil abgeleitet und nicht gespeichert.'
+        : 'Dieser Gegenpfeil wird aus der gespeicherten Eltern-/Kindbeziehung abgeleitet. Die Filter können beide Richtungen unabhängig ein- und ausblenden.'),
     );
     return;
   }
@@ -1236,6 +1307,7 @@ function showEdgePanel(edge, mode = 'view') {
     try {
       const e = await api('PUT', `/api/edges/${d.dbId}`, { type: type.value.trim(), props: { ...sourceProperties, ...props.read() } });
       edge.data(edgeData(e));
+      refreshDerivedFamilyEdges();
       buildFilters(); applyFilters();
       runLayout({ fit: false });
       showEdgePanel(edge);
