@@ -35,7 +35,7 @@ Der Demo-Modus speichert Aenderungen nur im Arbeitsspeicher des Browsers. Fuer e
 4. Den Branch `main` pushen. `.github/workflows/pages.yml` baut ein Pages-Artefakt aus `static/` und laesst lokale Daten- und Entwicklungsdateien aus.
 5. Die resultierende URL notieren, typischerweise `https://OWNER.github.io/REPOSITORY/`.
 6. Diese exakte URL in Supabase unter **Authentication > URL Configuration** als Site URL setzen und als Redirect URL erlauben. Den lokalen Entwicklungs-URL ebenfalls erlauben, falls benoetigt.
-7. Unter **Authentication > Email** den Mailversand fuer den produktiven Einsatz konfigurieren. Die App fordert Magic Links nur fuer bereits eingeladene Nutzer an (`shouldCreateUser: false`).
+7. Unter **Authentication > Email** den Mailversand fuer den produktiven Einsatz konfigurieren. Die App unterstuetzt Passwort-Anmeldung und weiterhin Magic Links fuer bereits eingeladene Nutzer (`shouldCreateUser: false`).
 
 GitHub Pages hostet die statische Oberflaeche; es stellt keine privaten API-Secrets bereit und fuehrt keine FastAPI-Prozesse aus. Niemals einen Supabase `service_role` Key in `static/`, GitHub Actions Build-Artefakte oder den Browser geben.
 
@@ -56,7 +56,8 @@ do update set role = excluded.role;
 ```
 
 3. Fuer Bearbeitungsrechte `viewer` durch `editor` ersetzen. `owner` kann Netzwerk und Mitglieder verwalten.
-4. Die Person oeffnet die Pages-URL und fordert den Magic Link an. Der Login legt keine neuen Konten an; die Auth-Einladung muss vorher erfolgt sein.
+4. Die Person oeffnet den Einladungslink aus ihrer E-Mail auf der Pages-URL und legt dort ein Passwort fest. Danach meldet sie sich normalerweise mit E-Mail-Adresse und Passwort an; die Ansicht **Anmeldelink** bleibt als Alternative verfuegbar.
+5. Bei einem vergessenen Passwort waehlt die Person **Passwort vergessen?** und folgt dem Recovery-Link aus der E-Mail. Ein Login legt keine neuen Konten an; die Auth-Einladung muss vorher erfolgt sein.
 
 Die Admin-Oberflaeche zum Einladen und Verwalten von Mitgliedern ruft `manage-network-access` auf. Vor Nutzung dieser UI muss die Edge Function deployed und getestet sein. Der manuelle GitHub-Actions-Workflow `Deploy Supabase access function` setzt `APP_ORIGINS` auf die GitHub-Pages-Origin und die lokalen Entwicklungs-Origins und deployed die Funktion auf das konfigurierte Supabase-Projekt. Die URL-Pfade gehoeren nicht in diese Origin-Liste.
 

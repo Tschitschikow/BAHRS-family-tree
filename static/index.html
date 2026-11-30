@@ -27,12 +27,32 @@
         <h1>Supabase noch nicht verbunden</h1>
         <p>Tragen Sie Project URL und den öffentlichen Publishable/anon Key in <code>supabase-config.js</code> ein.</p>
       </div>
-      <form id="login-form">
+      <nav id="auth-modes" class="auth-modes" aria-label="Anmeldemethode">
+        <button id="auth-mode-password" class="active" type="button">Passwort</button>
+        <button id="auth-mode-link" type="button">Anmeldelink</button>
+      </nav>
+      <form id="password-login-form">
         <h1>Anmelden</h1>
-        <p>Sie benötigen eine Einladung für ein Netzwerk. Der Anmeldelink wird per E-Mail zugestellt.</p>
+        <label class="field"><span>E-Mail-Adresse</span><input id="password-login-email" type="email" autocomplete="username" required></label>
+        <label class="field"><span>Passwort</span><input id="password-login-password" type="password" autocomplete="current-password" required></label>
+        <button class="primary" type="submit">Anmelden</button>
+        <button id="btn-reset-password" class="text-button" type="button">Passwort vergessen?</button>
+        <p id="password-auth-message" class="hint" aria-live="polite"></p>
+      </form>
+      <form id="login-form" hidden>
+        <h1>Per Anmeldelink anmelden</h1>
+        <p>Der Link wird an eine bereits eingeladene Adresse gesendet.</p>
         <label class="field"><span>E-Mail-Adresse</span><input id="login-email" type="email" autocomplete="email" required></label>
         <button class="primary" type="submit">Anmeldelink senden</button>
         <p id="auth-message" class="hint" aria-live="polite"></p>
+      </form>
+      <form id="password-setup-form" hidden>
+        <h1>Passwort festlegen</h1>
+        <p id="password-setup-description">Lege ein Passwort für dein Konto fest.</p>
+        <label class="field"><span>Neues Passwort</span><input id="password-setup-password" type="password" autocomplete="new-password" minlength="10" required></label>
+        <label class="field"><span>Passwort wiederholen</span><input id="password-setup-confirm" type="password" autocomplete="new-password" minlength="10" required></label>
+        <button class="primary" type="submit">Passwort speichern</button>
+        <p id="password-setup-message" class="hint" aria-live="polite"></p>
       </form>
     </div>
   </section>
@@ -124,6 +144,6 @@
     <button id="btn-confirm-import" type="button" class="primary" disabled>Importieren</button>
   </dialog>
   <div id="status"></div>
-  <script src="./static/app.js?v=20261129-search-edges-1"></script>
+  <script src="./static/app.js?v=20261130-password-auth-2"></script>
 </body>
 </html>

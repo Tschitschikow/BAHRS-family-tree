@@ -71,6 +71,11 @@ input[type=range] { width: 100%; padding: 0; }
 .auth-box p { color: var(--muted); }
 .auth-box .field input { width: 100%; }
 .auth-box button { width: 100%; margin-top: 8px; }
+.auth-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 18px 0 14px; padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: #141821; }
+.auth-modes button { margin: 0; border-color: transparent; background: transparent; color: var(--muted); }
+.auth-modes button.active { border-color: var(--border); background: #303948; color: var(--text); }
+.auth-box .text-button { border-color: transparent; background: transparent; color: var(--muted); }
+.auth-box .text-button:hover { color: var(--text); }
 [hidden] { display: none !important; }
 #signed-in-user { margin: 0 4px; }
 .view-properties { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; margin: 8px 0; }

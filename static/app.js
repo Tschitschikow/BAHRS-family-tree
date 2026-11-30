@@ -1936,12 +1936,41 @@ if (window.isNetworkDemoMode) {
   $('#demo-label').hidden = false;
   loadProjects().catch(err => toast('Demo konnte nicht geladen werden: ' + err.message, 0));
 } else if (!authClient) {
+  $('#auth-modes').hidden = true;
+  $('#password-login-form').hidden = true;
   $('#login-form').hidden = true;
+  $('#password-setup-form').hidden = true;
   $('#setup-message').hidden = false;
 } else {
   let activeUserId = null;
+  let passwordSetupRequired = new URLSearchParams(window.location.search).get('set-password') === '1';
+
+  const setAuthMode = mode => {
+    const usePassword = mode === 'password';
+    $('#auth-mode-password').classList.toggle('active', usePassword);
+    $('#auth-mode-link').classList.toggle('active', !usePassword);
+    $('#password-login-form').hidden = !usePassword;
+    $('#login-form').hidden = usePassword;
+  };
+  $('#auth-mode-password').addEventListener('click', () => setAuthMode('password'));
+  $('#auth-mode-link').addEventListener('click', () => setAuthMode('link'));
+
   const syncSession = async session => {
     const user = session?.user || null;
+    if (user && passwordSetupRequired) {
+      activeUserId = user.id;
+      $('#auth-screen').hidden = false;
+      $('#app-header').hidden = true;
+      $('#app-main').hidden = true;
+      $('#auth-modes').hidden = true;
+      $('#password-login-form').hidden = true;
+      $('#login-form').hidden = true;
+      $('#password-setup-form').hidden = false;
+      $('#password-setup-description').textContent = user.email
+        ? `Lege ein Passwort für ${user.email} fest.`
+        : 'Lege ein Passwort für dein Konto fest.';
+      return;
+    }
     if ((user?.id || null) === activeUserId) return;
     activeUserId = user?.id || null;
     $('#auth-screen').hidden = Boolean(user);
@@ -1949,16 +1978,23 @@ if (window.isNetworkDemoMode) {
     $('#app-main').hidden = !user;
     $('#signed-in-user').textContent = user?.email || '';
     if (user) {
+      $('#auth-modes').hidden = true;
+      $('#password-setup-form').hidden = true;
       try {
         await refreshAdminControls(user.id);
         await loadProjects();
       }
       catch (err) { toast('Fehler beim Laden: ' + err.message, 0); }
-    } else if (cy) {
-      cy.destroy();
-      cy = null;
-      $('#btn-admin').hidden = true;
-      $('#btn-create-network').hidden = true;
+    } else {
+      $('#auth-modes').hidden = false;
+      $('#password-setup-form').hidden = true;
+      setAuthMode('password');
+      if (cy) {
+        cy.destroy();
+        cy = null;
+        $('#btn-admin').hidden = true;
+        $('#btn-create-network').hidden = true;
+      }
     }
   };
 
@@ -1974,6 +2010,8 @@ if (window.isNetworkDemoMode) {
   const resolveAuthCallback = async () => {
     const url = new URL(window.location.href);
     const hash = new URLSearchParams(url.hash.slice(1));
+    const callbackType = url.searchParams.get('type') || hash.get('type');
+    if (callbackType === 'invite' || callbackType === 'recovery') passwordSetupRequired = true;
     const callbackError = url.searchParams.get('error_description')
       || url.searchParams.get('error')
       || hash.get('error_description')
@@ -2007,6 +2045,41 @@ if (window.isNetworkDemoMode) {
     return response.data.session;
   };
 
+  $('#password-login-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const message = $('#password-auth-message');
+    message.textContent = 'Anmeldung läuft …';
+    try {
+      const { error } = await authClient.auth.signInWithPassword({
+        email: $('#password-login-email').value.trim(),
+        password: $('#password-login-password').value,
+      });
+      message.textContent = error ? error.message : '';
+    } catch (error) {
+      message.textContent = error.message || 'Anmeldung fehlgeschlagen.';
+    }
+  });
+
+  $('#btn-reset-password').addEventListener('click', async () => {
+    const message = $('#password-auth-message');
+    const email = $('#password-login-email').value.trim();
+    if (!email) {
+      message.textContent = 'Gib zuerst deine E-Mail-Adresse ein.';
+      return;
+    }
+    message.textContent = 'Anfrage wird gesendet …';
+    try {
+      const { error } = await authClient.auth.resetPasswordForEmail(email, {
+        redirectTo: window.location.origin + window.location.pathname,
+      });
+      message.textContent = error
+        ? error.message
+        : 'Falls ein Konto zu dieser Adresse besteht, erhältst du einen Link zum Festlegen eines neuen Passworts.';
+    } catch (error) {
+      message.textContent = error.message || 'Passwort-Link konnte nicht angefordert werden.';
+    }
+  });
+
   $('#login-form').addEventListener('submit', async event => {
     event.preventDefault();
     const message = $('#auth-message');
@@ -2021,11 +2094,42 @@ if (window.isNetworkDemoMode) {
       message.textContent = error.message || 'Anmeldelink konnte nicht angefordert werden.';
     }
   });
+
+  $('#password-setup-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const message = $('#password-setup-message');
+    const password = $('#password-setup-password').value;
+    const confirmation = $('#password-setup-confirm').value;
+    if (password.length < 10) {
+      message.textContent = 'Das Passwort muss mindestens 10 Zeichen lang sein.';
+      return;
+    }
+    if (password !== confirmation) {
+      message.textContent = 'Die Passwörter stimmen nicht überein.';
+      return;
+    }
+    message.textContent = 'Passwort wird gespeichert …';
+    try {
+      const { error } = await authClient.auth.updateUser({ password });
+      if (error) throw error;
+      passwordSetupRequired = false;
+      const url = new URL(window.location.href);
+      url.searchParams.delete('set-password');
+      window.history.replaceState({}, document.title, `${url.pathname}${url.search}${url.hash}`);
+      activeUserId = null;
+      const { data } = await authClient.auth.getSession();
+      await syncSession(data.session);
+    } catch (error) {
+      message.textContent = error.message || 'Passwort konnte nicht gespeichert werden.';
+    }
+  });
+
   $('#btn-logout').addEventListener('click', async () => {
     const { error } = await authClient.auth.signOut();
     if (error) toast('Abmelden fehlgeschlagen: ' + error.message, 5000);
   });
-  authClient.auth.onAuthStateChange((_event, session) => {
+  authClient.auth.onAuthStateChange((event, session) => {
+    if (event === 'PASSWORD_RECOVERY') passwordSetupRequired = true;
     void syncSession(session);
   });
   (async () => {
@@ -2035,6 +2139,7 @@ if (window.isNetworkDemoMode) {
       await syncSession(session);
     } catch (error) {
       $('#auth-message').textContent = 'Anmeldung fehlgeschlagen: ' + error.message;
+      $('#password-auth-message').textContent = 'Anmeldung fehlgeschlagen: ' + error.message;
     }
   })();
 }
