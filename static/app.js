@@ -1933,6 +1933,7 @@ if (window.isNetworkDemoMode) {
   $('#app-main').hidden = false;
   $('#signed-in-user').textContent = 'Beispielmodus';
   $('#btn-logout').hidden = true;
+  $('#btn-change-password').hidden = true;
   $('#demo-label').hidden = false;
   loadProjects().catch(err => toast('Demo konnte nicht geladen werden: ' + err.message, 0));
 } else if (!authClient) {
@@ -2121,6 +2122,36 @@ if (window.isNetworkDemoMode) {
       await syncSession(data.session);
     } catch (error) {
       message.textContent = error.message || 'Passwort konnte nicht gespeichert werden.';
+    }
+  });
+
+  $('#btn-change-password').addEventListener('click', () => {
+    $('#password-change-message').textContent = '';
+    $('#password-change-form').reset();
+    $('#password-change-dialog').showModal();
+    $('#password-change-password').focus();
+  });
+  $('#btn-close-password-change').addEventListener('click', () => $('#password-change-dialog').close());
+  $('#password-change-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const message = $('#password-change-message');
+    const password = $('#password-change-password').value;
+    if (password.length < 10) {
+      message.textContent = 'Das Passwort muss mindestens 10 Zeichen lang sein.';
+      return;
+    }
+    if (password !== $('#password-change-confirm').value) {
+      message.textContent = 'Die Passwörter stimmen nicht überein.';
+      return;
+    }
+    message.textContent = 'Passwort wird gespeichert …';
+    try {
+      const { error } = await authClient.auth.updateUser({ password });
+      if (error) throw error;
+      $('#password-change-dialog').close();
+      toast('Passwort wurde geändert.');
+    } catch (error) {
+      message.textContent = error.message || 'Passwort konnte nicht geändert werden.';
     }
   });
 

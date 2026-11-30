@@ -72,6 +72,7 @@
     <button id="btn-excel">Excel Import/Export</button>
     <button id="btn-admin" hidden>Admin</button>
     <span id="signed-in-user" class="hint"></span>
+    <button id="btn-change-password" type="button">Passwort ändern</button>
     <button id="btn-logout">Abmelden</button>
   </header>
   <main id="app-main" hidden>
@@ -83,6 +84,18 @@
     </div>
     <aside id="panel"></aside>
   </main>
+  <dialog id="password-change-dialog" class="access-dialog password-change-dialog">
+    <div class="dialog-heading">
+      <h2>Passwort ändern</h2>
+      <button id="btn-close-password-change" type="button" aria-label="Schließen">Schließen</button>
+    </div>
+    <form id="password-change-form">
+      <label class="field"><span>Neues Passwort</span><input id="password-change-password" type="password" autocomplete="new-password" minlength="10" required></label>
+      <label class="field"><span>Passwort wiederholen</span><input id="password-change-confirm" type="password" autocomplete="new-password" minlength="10" required></label>
+      <button class="primary" type="submit">Passwort speichern</button>
+      <p id="password-change-message" class="hint" aria-live="polite"></p>
+    </form>
+  </dialog>
   <dialog id="access-dialog" class="access-dialog">
     <div class="dialog-heading">
       <h2>Admin</h2>
@@ -144,6 +157,6 @@
     <button id="btn-confirm-import" type="button" class="primary" disabled>Importieren</button>
   </dialog>
   <div id="status"></div>
-  <script src="./static/app.js?v=20261130-password-auth-2"></script>
+  <script src="./static/app.js?v=20261130-password-change-1"></script>
 </body>
 </html>
