@@ -68,6 +68,7 @@ let organicGraph = null;
 let hoveredOrganicNode = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
+let initialProjectLoad = true;
 let tableSort = { key: 'family_name', direction: 1 };
 const organicSettings = { repulsion: 4000, distance: 600, marriageStrength: 115 };
 const forceSettings = { repulsion: 9000, edgeLength: 450, minGap: 190 };
@@ -199,21 +200,39 @@ const STYLE = [
 
 // ---------- Laden ----------
 async function loadProjects() {
-  const projects = await api('GET', '/api/projects');
-  const sel = $('#project');
-  sel.replaceChildren(...projects.map(p => el('option', { value: p.id }, p.name)));
-  const controls = ['project', 'layout', 'search', 'btn-fit', 'btn-png', 'btn-json', 'btn-excel'];
-  controls.forEach(id => { $(`#${id}`).disabled = projects.length === 0; });
-  if (!projects.length) {
-    if (cy) { cy.destroy(); cy = null; }
-    $('#filters').replaceChildren();
-    $('#panel').replaceChildren(el('h2', {}, 'Noch kein Netzwerk freigegeben'),
-      el('p', { className: 'hint' }, 'Bitten Sie den Administrator, Ihre E-Mail-Adresse zu einem Netzwerk hinzuzufügen.'));
-    $('#cy').replaceChildren();
-    return;
+  const isInitialLoad = initialProjectLoad;
+  initialProjectLoad = false;
+  if (isInitialLoad) {
+    $('#startup-loading').hidden = false;
+    $('#app-header').inert = true;
+    $('#app-main').inert = true;
   }
-  sel.onchange = () => loadProject(sel.value);
-  await loadProject(projects[0].id);
+  try {
+    const projects = await api('GET', '/api/projects');
+    const sel = $('#project');
+    sel.replaceChildren(...projects.map(p => el('option', { value: p.id }, p.name)));
+    const controls = ['project', 'layout', 'search', 'btn-fit', 'btn-png', 'btn-json', 'btn-excel'];
+    controls.forEach(id => { $(`#${id}`).disabled = projects.length === 0; });
+    if (!projects.length) {
+      if (cy) { cy.destroy(); cy = null; }
+      $('#filters').replaceChildren();
+      $('#panel').replaceChildren(el('h2', {}, 'Noch kein Netzwerk freigegeben'),
+        el('p', { className: 'hint' }, 'Bitten Sie den Administrator, Ihre E-Mail-Adresse zu einem Netzwerk hinzuzufügen.'));
+      $('#cy').replaceChildren();
+      return;
+    }
+    sel.onchange = () => loadProject(sel.value);
+    await loadProject(projects[0].id);
+    if (isInitialLoad && project.kind === 'family' && $('#layout').value === 'organic' && organicGraph) {
+      await animateInitialOrganicLayout();
+    }
+  } finally {
+    if (isInitialLoad) {
+      $('#startup-loading').hidden = true;
+      $('#app-header').inert = false;
+      $('#app-main').inert = false;
+    }
+  }
 }
 
 function expandParentChildVisualEdges(edges) {
@@ -285,6 +304,10 @@ async function loadProject(pid) {
   kind = KINDS[project.kind];
   tableSort = { key: project.kind === 'family' ? 'family_name' : 'label', direction: 1 };
   hidden.types.clear(); hidden.edgeTypes.clear(); hidden.props = {};
+  if (project.kind === 'family') {
+    hidden.edgeTypes.add('ist Kind von');
+    hidden.edgeTypes.add('ist Geschwister von');
+  }
   minNumeric = kind.numericFilter ? kind.numericFilter.min : 0;
   exitConnectMode();
 
@@ -313,6 +336,7 @@ async function loadProject(pid) {
     style: STYLE,
     minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12,
   });
+  cy.edges().forEach(edge => edge.toggleClass('hidden', hidden.edgeTypes.has(edge.data('type'))));
   if (project.kind === 'family' && typeof cy.nodeHtmlLabel === 'function') {
     try {
       cy.nodeHtmlLabel([{
@@ -420,8 +444,40 @@ function applyOrganicForces() {
   organicGraph.d3ReheatSimulation();
 }
 
+function animateInitialOrganicLayout() {
+  const initialRepulsion = organicSettings.repulsion;
+  const initialDistance = organicSettings.distance;
+  const repulsionSlider = $('#filters input[aria-label="Abstoßung"]');
+  const distanceSlider = $('#filters input[aria-label="Verbindungsabstand"]');
+  return new Promise((resolve, reject) => {
+    const startTime = performance.now();
+    const animate = () => {
+      try {
+        const progress = Math.min(1, (performance.now() - startTime) / 2500);
+        const movement = Math.sin(progress * Math.PI * 2) * Math.sin(progress * Math.PI);
+        organicSettings.repulsion = Math.round((initialRepulsion + 1500 * movement) / 100) * 100;
+        organicSettings.distance = Math.round((initialDistance + 180 * movement) / 10) * 10;
+        if (repulsionSlider) repulsionSlider.value = organicSettings.repulsion;
+        if (distanceSlider) distanceSlider.value = organicSettings.distance;
+        applyOrganicForces();
+        fitOrganicGraph();
+        if (progress < 1) setTimeout(animate, 150);
+        else resolve();
+      } catch (error) {
+        organicSettings.repulsion = initialRepulsion;
+        organicSettings.distance = initialDistance;
+        if (repulsionSlider) repulsionSlider.value = initialRepulsion;
+        if (distanceSlider) distanceSlider.value = initialDistance;
+        reject(error);
+      }
+    };
+    setTimeout(animate, 0);
+  });
+}
+
 function startOrganicLayout(fit = true) {
   if (!organicGraph) {
+    const arrowPosition = 0.6;
     organicGraph = ForceGraph()($('#organic-graph'))
       .backgroundColor('#141821')
       .nodeLabel(node => escapeHtml(node.element.data('displayName')))
@@ -480,17 +536,26 @@ function startOrganicLayout(fit = true) {
       .linkLineDash(link => link.element.data('lineStyle') === 'dashed' ? [4, 3] : null)
       .linkCurvature(link => link.element.data('curveDistance') ? 0.12 : 0)
       .linkDirectionalArrowLength(link => link.element.data('arrow') === 'triangle' ? 12 : 0)
-      .linkDirectionalArrowRelPos(0.6)
+      .linkDirectionalArrowRelPos(arrowPosition)
       .linkCanvasObjectMode(() => 'after')
       .linkCanvasObject((link, context) => {
         const source = link.source, target = link.target;
         if (!Number.isFinite(source.x) || !Number.isFinite(target.x)) return;
         const deltaX = target.x - source.x, deltaY = target.y - source.y;
         if (!deltaX && !deltaY) return;
-        const curvature = link.element.data('curveDistance') ? 0.12 : 0;
-        const labelX = (source.x + target.x) / 2 - deltaY * curvature / 2;
-        const labelY = (source.y + target.y) / 2 + deltaX * curvature / 2;
-        let angle = Math.atan2(deltaY, deltaX);
+        const position = link.element.data('arrow') === 'triangle' ? arrowPosition : 0.5;
+        const control = link.__controlPoints;
+        const curved = control && control.length === 2;
+        const remaining = 1 - position;
+        const labelX = curved
+          ? remaining * remaining * source.x + 2 * remaining * position * control[0] + position * position * target.x
+          : source.x + position * deltaX;
+        const labelY = curved
+          ? remaining * remaining * source.y + 2 * remaining * position * control[1] + position * position * target.y
+          : source.y + position * deltaY;
+        const tangentX = curved ? remaining * (control[0] - source.x) + position * (target.x - control[0]) : deltaX;
+        const tangentY = curved ? remaining * (control[1] - source.y) + position * (target.y - control[1]) : deltaY;
+        let angle = Math.atan2(tangentY, tangentX);
         if (angle > Math.PI / 2 || angle < -Math.PI / 2) angle += Math.PI;
         context.save();
         context.translate(labelX, labelY);
@@ -501,11 +566,14 @@ function startOrganicLayout(fit = true) {
         context.lineWidth = 3;
         context.strokeStyle = '#141821';
         context.fillStyle = link.element.hasClass('faded') ? '#89949f66' : '#cfd6e4';
-        context.strokeText(link.element.data('type'), 0, -3);
-        context.fillText(link.element.data('type'), 0, -3);
+        context.strokeText(link.element.data('type'), 0, -5);
+        context.fillText(link.element.data('type'), 0, -5);
         context.restore();
       })
-      .onNodeHover(node => { hoveredOrganicNode = node || null; })
+      .onNodeHover(node => {
+        hoveredOrganicNode = node || null;
+        redrawOrganicGraph();
+      })
       .onNodeClick(node => { organicInteracted = true; node.element.emit('tap'); })
       .onLinkClick(link => { organicInteracted = true; link.element.emit('tap'); })
       .onBackgroundClick(() => { organicInteracted = true; cy.emit('tap'); })
@@ -2054,8 +2122,7 @@ if (window.isNetworkDemoMode) {
       $('#auth-modes').hidden = true;
       $('#password-setup-form').hidden = true;
       try {
-        await refreshAdminControls(user.id);
-        await loadProjects();
+        await Promise.all([refreshAdminControls(user.id), loadProjects()]);
       }
       catch (err) { toast('Fehler beim Laden: ' + err.message, 0); }
     } else {

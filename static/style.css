@@ -17,6 +17,10 @@ header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding:
 body { display: flex; flex-direction: column; }
 main { display: flex; flex: 1; min-height: 0; }
 #graph-stage { position: relative; flex: 1; min-width: 300px; background: radial-gradient(circle at center, #1c2233 0%, var(--bg) 70%); }
+.startup-loading { position: fixed; inset: 0; z-index: 1000; display: flex; justify-content: center; align-items: flex-start; padding: 18px; cursor: wait; }
+.startup-loading-message { display: flex; align-items: center; gap: 9px; padding: 9px 14px; border: 1px solid #49566b; border-radius: 6px; background: #1d2230ed; box-shadow: 0 4px 18px #0006; color: var(--text); }
+.startup-loading-spinner { width: 14px; height: 14px; border: 2px solid #8c95a8; border-top-color: #e8ecf3; border-radius: 50%; animation: startup-spin .8s linear infinite; }
+@keyframes startup-spin { to { transform: rotate(360deg); } }
 #cy, #organic-graph, #person-table-view { position: absolute; inset: 0; width: 100%; height: 100%; }
 #person-table-view { overflow: auto; padding: 20px 24px; background: #171b23; }
 #person-table-view[hidden] { display: none; }

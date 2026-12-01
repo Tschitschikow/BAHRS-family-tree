@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Familienstammbaum</title>
-  <link rel="stylesheet" href="./static/style.css?v=20261129-live-search-1">
+  <link rel="stylesheet" href="./static/style.css?v=20261201-loading-1">
   <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
   <script src="https://unpkg.com/dagre@0.8.5/dist/dagre.min.js"></script>
   <script src="https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
@@ -84,6 +84,9 @@
     </div>
     <aside id="panel"></aside>
   </main>
+  <div id="startup-loading" class="startup-loading" hidden>
+    <div class="startup-loading-message" role="status" aria-live="polite"><span class="startup-loading-spinner" aria-hidden="true"></span>Stammbaum lädt...</div>
+  </div>
   <dialog id="password-change-dialog" class="access-dialog password-change-dialog">
     <div class="dialog-heading">
       <h2>Passwort ändern</h2>
@@ -157,6 +160,6 @@
     <button id="btn-confirm-import" type="button" class="primary" disabled>Importieren</button>
   </dialog>
   <div id="status"></div>
-  <script src="./static/app.js?v=20261130-family-relations-1"></script>
+  <script src="./static/app.js?v=20261201-loading-1"></script>
 </body>
 </html>
