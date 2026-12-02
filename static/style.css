@@ -21,7 +21,7 @@ main { display: flex; flex: 1; min-height: 0; }
 .startup-loading-message { display: flex; align-items: center; gap: 9px; padding: 9px 14px; border: 1px solid #49566b; border-radius: 6px; background: #1d2230ed; box-shadow: 0 4px 18px #0006; color: var(--text); }
 .startup-loading-spinner { width: 14px; height: 14px; border: 2px solid #8c95a8; border-top-color: #e8ecf3; border-radius: 50%; animation: startup-spin .8s linear infinite; }
 @keyframes startup-spin { to { transform: rotate(360deg); } }
-#cy, #organic-graph, #person-table-view { position: absolute; inset: 0; width: 100%; height: 100%; }
+#cy, #organic-graph, #person-table-view, #classic-graph { position: absolute; inset: 0; width: 100%; height: 100%; }
 #person-table-view { overflow: auto; padding: 20px 24px; background: #171b23; }
 #person-table-view[hidden] { display: none; }
 .person-table-heading { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 16px; }
@@ -111,6 +111,14 @@ input[type=range] { width: 100%; padding: 0; }
 .organic-force-setting { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .organic-force-setting input[type=range] { margin: 0; }
 .force-scale { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+.classic-history { display: flex; align-items: center; gap: 6px; margin: 12px 0 18px; }
+.classic-history button { width: 36px; height: 32px; font-size: 18px; line-height: 1; }
+.classic-history .hint { margin-left: auto; }
+.classic-selected { padding: 8px 0; overflow-wrap: anywhere; font-weight: 600; }
+.classic-actions { display: grid; gap: 6px; }
+.classic-actions button { display: flex; justify-content: space-between; text-align: left; }
+.classic-actions button:disabled, .classic-history button:disabled { opacity: .45; cursor: default; }
+#filters select, #filters input[type=search] { width: 100%; }
 .person-properties { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
 .person-properties > h3, .person-properties > .full-width { grid-column: 1 / -1; }
 .person-properties .field { min-width: 0; }

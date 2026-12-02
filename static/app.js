@@ -65,6 +65,11 @@ let forceSimulation = null;
 let forceNodesById = new Map();
 let forceDragHandlers = null;
 let organicGraph = null;
+let classicGraph = null;
+let classicPersonId = null;
+let classicState = { nodes: new Map(), edges: new Map(), selected: null };
+let classicHistory = [];
+let classicFuture = [];
 let hoveredOrganicNode = null;
 let organicNeedsFit = false;
 let organicInteracted = false;
@@ -296,12 +301,20 @@ function refreshDerivedFamilyEdges() {
 
 async function loadProject(pid) {
   if (organicGraph) organicGraph.graphData({ nodes: [], links: [] }).pauseAnimation();
+  if (classicGraph) { classicGraph.destroy(); classicGraph = null; }
+  classicPersonId = null;
+  classicState = { nodes: new Map(), edges: new Map(), selected: null };
+  classicHistory = [];
+  classicFuture = [];
   $('#cy').hidden = false;
   $('#organic-graph').hidden = true;
   $('#person-table-view').hidden = true;
+  $('#classic-graph').hidden = true;
   const graph = await api('GET', `/api/projects/${pid}/graph`);
   project = graph.project;
   kind = KINDS[project.kind];
+  $('#layout option[value="classic"]').hidden = project.kind !== 'family';
+  if (project.kind !== 'family' && $('#layout').value === 'classic') $('#layout').value = 'organic';
   tableSort = { key: project.kind === 'family' ? 'family_name' : 'label', direction: 1 };
   hidden.types.clear(); hidden.edgeTypes.clear(); hidden.props = {};
   if (project.kind === 'family') {
@@ -865,13 +878,208 @@ function startForceSimulation(elements, { fit = true } = {}) {
   return true;
 }
 
+function classicNameMatches(node, term) {
+  const data = node.data();
+  const text = [data.displayName, data.label, data.props?.given_name, data.props?.family_name, data.props?.maiden_name]
+    .filter(Boolean).join(' ').toLocaleLowerCase('de-DE');
+  return term.toLocaleLowerCase('de-DE').trim().split(/\s+/).every(word => text.includes(word));
+}
+
+function renderClassicControls() {
+  const people = cy.nodes().toArray().sort((left, right) =>
+    left.data('displayName').localeCompare(right.data('displayName'), 'de'));
+  const searchInput = el('input', { type: 'search', placeholder: 'Name suchen', 'aria-label': 'Startperson suchen' });
+  const select = el('select', { 'aria-label': 'Startperson', size: '7' },
+    el('option', { value: '' }, 'Person auswählen'),
+    ...people.map(node => el('option', { value: node.id() }, node.data('displayName'))));
+  select.value = classicPersonId || '';
+  searchInput.addEventListener('input', () => {
+    const term = searchInput.value.trim();
+    select.replaceChildren(el('option', { value: '' }, 'Person auswählen'),
+      ...people.filter(node => classicNameMatches(node, term))
+        .map(node => el('option', { value: node.id() }, node.data('displayName'))));
+    select.value = classicPersonId || '';
+  });
+  select.addEventListener('change', () => {
+    if (classicState.nodes.size > 1 && select.value !== classicPersonId
+      && !confirm('Eine neue Startperson ersetzt den bisherigen Stammbaum. Fortfahren?')) {
+      select.value = classicPersonId || '';
+      return;
+    }
+    classicPersonId = select.value || null;
+    classicState = { nodes: new Map(), edges: new Map(), selected: classicPersonId };
+    if (classicPersonId) classicState.nodes.set(classicPersonId, 0);
+    classicHistory = [];
+    classicFuture = [];
+    renderClassicGraph();
+    renderClassicPanel();
+  });
+  $('#filters').replaceChildren(el('h3', {}, 'Startperson'),
+    el('label', { className: 'field' }, searchInput),
+    el('label', { className: 'field' }, select));
+  renderClassicPanel();
+}
+
+function classicSnapshot() {
+  return { nodes: new Map(classicState.nodes), edges: new Map(classicState.edges), selected: classicState.selected };
+}
+
+function classicRelations(personId, relation) {
+  const person = cy.getElementById(personId);
+  if (!person.length) return [];
+  const matches = new Map();
+  person.connectedEdges().forEach(edge => {
+    const data = edge.data();
+    const source = edge.source().id(), target = edge.target().id();
+    let other, generation = 0, key, nextData;
+    if (data.type === 'ist Elternteil von' || data.type === 'ist Kind von') {
+      const parent = data.type === 'ist Elternteil von' ? source : target;
+      const child = data.type === 'ist Elternteil von' ? target : source;
+      if (relation === 'parents' && child === personId) { other = parent; generation = -1; }
+      else if (relation === 'children' && parent === personId) { other = child; generation = 1; }
+      else return;
+      key = `parent:${parent}:${child}`;
+      nextData = { ...data, id: key, source: parent, target: child, type: 'ist Elternteil von', arrow: 'triangle', color: kind.edgeColors['ist Elternteil von'], lineStyle: 'solid', curveDistance: 0 };
+    } else if (relation === 'siblings' && data.type === 'ist Geschwister von') {
+      other = source === personId ? target : source;
+      key = `siblings:${[source, target].sort().join(':')}`;
+      nextData = { ...data, id: key, source, target, arrow: 'none', curveDistance: 0 };
+    } else if (relation === 'spouses' && (['current_marriage', 'former_marriage'].includes(data.category)
+      || ['ist verheiratet mit', 'ist geschieden von'].includes(data.type))) {
+      other = source === personId ? target : source;
+      key = `spouse:${data.type}:${[source, target].sort().join(':')}`;
+      nextData = { ...data, id: key, source, target, arrow: 'none', curveDistance: 0 };
+    } else return;
+    if (other !== personId) matches.set(key, { other, generation, key, data: nextData });
+  });
+  return [...matches.values()];
+}
+
+function renderClassicPanel() {
+  const panel = $('#panel');
+  const person = classicState.selected && cy.getElementById(classicState.selected);
+  const history = el('div', { className: 'classic-history' });
+  const undo = el('button', { type: 'button', title: 'Schritt zurück', 'aria-label': 'Schritt zurück', onclick: () => {
+    if (!classicHistory.length) return;
+    classicFuture.push(classicSnapshot());
+    classicState = classicHistory.pop();
+    renderClassicGraph(); renderClassicPanel();
+  } }, '←');
+  const redo = el('button', { type: 'button', title: 'Schritt wiederholen', 'aria-label': 'Schritt wiederholen', onclick: () => {
+    if (!classicFuture.length) return;
+    classicHistory.push(classicSnapshot());
+    classicState = classicFuture.pop();
+    renderClassicGraph(); renderClassicPanel();
+  } }, '→');
+  undo.disabled = !classicHistory.length;
+  redo.disabled = !classicFuture.length;
+  history.append(undo, redo, el('span', { className: 'hint' }, `${classicState.nodes.size} ${classicState.nodes.size === 1 ? 'Person' : 'Personen'}`));
+  panel.replaceChildren(el('h2', {}, 'Klassischer Stammbaum'), history);
+  if (!person || !person.length) return;
+  panel.append(el('h3', {}, 'Ausgewählte Person'), el('div', { className: 'classic-selected' }, person.data('displayName')),
+    el('h3', {}, 'Verbindungen hinzufügen'));
+  const actions = el('div', { className: 'classic-actions' });
+  for (const [relation, label] of [['parents', 'Eltern'], ['children', 'Kinder'], ['siblings', 'Geschwister'], ['spouses', 'Ehe']]) {
+    const matches = classicRelations(person.id(), relation);
+    const remaining = matches.filter(match => !classicState.edges.has(match.key));
+    const button = el('button', { type: 'button', onclick: () => {
+      classicHistory.push(classicSnapshot());
+      classicFuture = [];
+      const generation = classicState.nodes.get(person.id());
+      remaining.forEach(match => {
+        if (!classicState.nodes.has(match.other)) classicState.nodes.set(match.other, generation + match.generation);
+        classicState.edges.set(match.key, match.data);
+      });
+      renderClassicGraph(); renderClassicPanel();
+    } }, label, el('span', { className: 'count' }, String(remaining.length)));
+    button.disabled = !remaining.length;
+    actions.append(button);
+  }
+  panel.append(actions);
+}
+
+function classicPositions() {
+  const generations = new Map();
+  classicState.nodes.forEach((generation, id) => {
+    if (!generations.has(generation)) generations.set(generation, []);
+    generations.get(generation).push(id);
+  });
+  const positions = new Map();
+  [...generations.keys()].sort((left, right) => left - right).forEach(generation => {
+    const ids = generations.get(generation).sort((left, right) =>
+      cy.getElementById(left).data('displayName').localeCompare(cy.getElementById(right).data('displayName'), 'de'));
+    const remaining = new Set(ids);
+    const ordered = [];
+    while (remaining.size) {
+      const first = remaining.values().next().value;
+      const group = [first];
+      remaining.delete(first);
+      for (let index = 0; index < group.length; index++) {
+        cy.getElementById(group[index]).connectedEdges().forEach(edge => {
+          const data = edge.data();
+          if (!['ist verheiratet mit', 'ist geschieden von'].includes(data.type)
+            && !['current_marriage', 'former_marriage'].includes(data.category)) return;
+          const partner = edge.source().id() === group[index] ? edge.target().id() : edge.source().id();
+          if (partner && remaining.has(partner)) { remaining.delete(partner); group.push(partner); }
+        });
+      }
+      ordered.push(...group);
+    }
+    ordered.forEach((id, index) => positions.set(id, { x: (index - (ordered.length - 1) / 2) * 240, y: generation * 220 }));
+  });
+  return positions;
+}
+
+function renderClassicGraph() {
+  if (!classicGraph) {
+    classicGraph = cytoscape({ container: $('#classic-graph'), elements: [], style: [...STYLE,
+      { selector: 'node[networkKind = "family"]', style: { 'font-size': 14, 'text-max-width': '170px' } },
+      { selector: 'edge', style: { 'curve-style': 'straight', label: 'data(type)', 'font-size': 9, color: '#cfd6e4', 'text-background-color': '#141821', 'text-background-opacity': 0.85, 'text-background-padding': 2 } },
+      { selector: 'edge[type = "ist Elternteil von"]', style: { 'curve-style': 'taxi', 'taxi-direction': 'downward', 'taxi-turn': '50%' } },
+      { selector: 'edge[type = "ist Geschwister von"]', style: { 'curve-style': 'unbundled-bezier', 'control-point-distances': -120, 'control-point-weights': 0.5 } },
+      { selector: 'node.classic-selected-node', style: { 'border-color': '#ffd54f', 'border-width': 4, 'border-opacity': 1 } },
+    ], minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12, autoungrabify: true });
+    classicGraph.on('tap', 'node', event => {
+      classicState.selected = event.target.id();
+      classicGraph.nodes().removeClass('classic-selected-node');
+      event.target.addClass('classic-selected-node');
+      renderClassicPanel();
+    });
+  }
+  classicGraph.elements().remove();
+  const positions = classicPositions();
+  classicGraph.add([...classicState.nodes.keys()].map(id => ({
+    group: 'nodes', data: { ...cy.getElementById(id).data() }, position: positions.get(id),
+    classes: id === classicState.selected ? 'classic-selected-node' : '',
+  })).concat([...classicState.edges.values()].map(data => ({ group: 'edges', data: { ...data } }))));
+  searchClassic($('#search').value, false);
+  classicGraph.resize();
+  if (classicGraph.nodes().length) {
+    classicGraph.fit(classicGraph.elements(), 80);
+    if (classicGraph.zoom() > 1.2) classicGraph.zoom({ level: 1.2, renderedPosition: { x: classicGraph.width() / 2, y: classicGraph.height() / 2 } });
+  }
+}
+
 function runLayout({ fit = true } = {}) {
   stopForceSimulation();
   const name = $('#layout').value;
   const isTable = name === 'table';
+  const isClassic = name === 'classic';
+  $('#classic-graph').hidden = !isClassic;
+  $('#search').hidden = false;
   $('#btn-fit').hidden = isTable;
   $('#btn-png').hidden = isTable;
-  $('#search').placeholder = isTable ? 'Tabelle filtern …' : 'Suchen …';
+  $('#search').placeholder = isClassic ? 'Im Stammbaum suchen …' : isTable ? 'Tabelle filtern …' : 'Suchen …';
+  if (isClassic) {
+    if (organicGraph) organicGraph.pauseAnimation();
+    $('#cy').hidden = true;
+    $('#organic-graph').hidden = true;
+    $('#person-table-view').hidden = true;
+    renderClassicControls();
+    renderClassicGraph();
+    searchClassic($('#search').value, false);
+    return;
+  }
   if (isTable) {
     if (organicGraph) organicGraph.pauseAnimation();
     $('#cy').hidden = true;
@@ -934,6 +1142,10 @@ function checkGroup(title, entries, set, swatch, lineSwatch = false, formatValue
 }
 
 function buildFilters() {
+  if ($('#layout').value === 'classic') {
+    renderClassicControls();
+    return;
+  }
   const f = $('#filters');
   f.replaceChildren();
   const nodes = cy.nodes(), edges = cy.edges();
@@ -1053,7 +1265,20 @@ function highlight(ele) {
   redrawOrganicGraph();
 }
 
+function searchClassic(term, zoom) {
+  if (!classicGraph) return;
+  const query = term.trim();
+  const matches = classicGraph.nodes().filter(node => query && classicNameMatches(node, query));
+  classicGraph.nodes().removeClass('match');
+  matches.addClass('match');
+  if (zoom && matches.length) classicGraph.animate({ fit: { eles: matches, padding: 120 }, duration: 400 });
+}
+
 function search(term, zoom) {
+  if ($('#layout').value === 'classic') {
+    searchClassic(term, zoom);
+    return;
+  }
   cy.nodes().removeClass('match');
   const t = term.trim();
   if (!t) {
@@ -1953,15 +2178,18 @@ async function createFamilyNetwork() {
 $('#layout').addEventListener('change', () => {
   buildFilters();
   runLayout();
+  if ($('#layout').value !== 'classic') showEmptyPanel();
 });
 $('#search').addEventListener('input', e => search(e.target.value, false));
 $('#search').addEventListener('keydown', e => { if (e.key === 'Enter') search(e.target.value, true); });
 $('#btn-fit').addEventListener('click', () => {
   if ($('#layout').value === 'organic') fitOrganicGraph();
+  else if ($('#layout').value === 'classic') { if (classicGraph.nodes().length) classicGraph.fit(classicGraph.nodes(), 80); }
   else cy.animate({ fit: { eles: cy.elements(':visible'), padding: 50 }, duration: 600 });
 });
 $('#btn-png').addEventListener('click', () => {
   if ($('#layout').value === 'organic') download(`${project.name}.png`, $('#organic-graph canvas').toDataURL('image/png'));
+  else if ($('#layout').value === 'classic') download(`${project.name}-stammbaum.png`, classicGraph.png({ full: true, scale: 2, bg: '#141821' }));
   else download(`${project.name}.png`, cy.png({ full: true, scale: 2, bg: '#141821' }));
 });
 $('#btn-json').addEventListener('click', async () => {
