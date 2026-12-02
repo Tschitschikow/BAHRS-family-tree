@@ -67,7 +67,7 @@ let forceDragHandlers = null;
 let organicGraph = null;
 let classicGraph = null;
 let classicPersonId = null;
-let classicState = { nodes: new Map(), edges: new Map(), selected: null };
+let classicState = { nodes: new Map(), edges: new Map(), positions: new Map(), selected: null };
 let classicHistory = [];
 let classicFuture = [];
 let hoveredOrganicNode = null;
@@ -303,7 +303,7 @@ async function loadProject(pid) {
   if (organicGraph) organicGraph.graphData({ nodes: [], links: [] }).pauseAnimation();
   if (classicGraph) { classicGraph.destroy(); classicGraph = null; }
   classicPersonId = null;
-  classicState = { nodes: new Map(), edges: new Map(), selected: null };
+  classicState = { nodes: new Map(), edges: new Map(), positions: new Map(), selected: null };
   classicHistory = [];
   classicFuture = [];
   $('#cy').hidden = false;
@@ -907,7 +907,7 @@ function renderClassicControls() {
       return;
     }
     classicPersonId = select.value || null;
-    classicState = { nodes: new Map(), edges: new Map(), selected: classicPersonId };
+    classicState = { nodes: new Map(), edges: new Map(), positions: new Map(), selected: classicPersonId };
     if (classicPersonId) classicState.nodes.set(classicPersonId, 0);
     classicHistory = [];
     classicFuture = [];
@@ -921,7 +921,7 @@ function renderClassicControls() {
 }
 
 function classicSnapshot() {
-  return { nodes: new Map(classicState.nodes), edges: new Map(classicState.edges), selected: classicState.selected };
+  return { nodes: new Map(classicState.nodes), edges: new Map(classicState.edges), positions: new Map(classicState.positions), selected: classicState.selected };
 }
 
 function classicRelations(personId, relation) {
@@ -1000,6 +1000,19 @@ function renderClassicPanel() {
 
 function classicPositions() {
   const generations = new Map();
+  const sameGenerationCounts = new Map();
+  const parentCounts = new Map();
+  classicState.edges.forEach(edge => {
+    const sourceGeneration = classicState.nodes.get(edge.source);
+    const targetGeneration = classicState.nodes.get(edge.target);
+    if (sourceGeneration === targetGeneration) {
+      sameGenerationCounts.set(sourceGeneration, (sameGenerationCounts.get(sourceGeneration) || 0) + 1);
+    } else if (edge.type === 'ist Elternteil von') {
+      const generation = Math.min(sourceGeneration, targetGeneration);
+      parentCounts.set(generation, (parentCounts.get(generation) || 0) + 1);
+    }
+  });
+  const rowSpacing = 260 + Math.max(0, ...sameGenerationCounts.values()) * 32 + Math.max(0, ...parentCounts.values()) * 32;
   classicState.nodes.forEach((generation, id) => {
     if (!generations.has(generation)) generations.set(generation, []);
     generations.get(generation).push(id);
@@ -1025,9 +1038,50 @@ function classicPositions() {
       }
       ordered.push(...group);
     }
-    ordered.forEach((id, index) => positions.set(id, { x: (index - (ordered.length - 1) / 2) * 240, y: generation * 220 }));
+    const occupied = ordered.filter(id => classicState.positions.has(id)).map(id => classicState.positions.get(id));
+    ordered.forEach((id, index) => {
+      const desired = (index - (ordered.length - 1) / 2) * 280;
+      let x = classicState.positions.get(id);
+      if (x == null) {
+        const candidates = [desired, ...occupied.flatMap(value => [value - 280, value + 280])];
+        x = candidates.filter(value => occupied.every(other => Math.abs(value - other) >= 280 - 0.001))
+          .sort((left, right) => Math.abs(left - desired) - Math.abs(right - desired))[0];
+        occupied.push(x);
+      }
+      positions.set(id, { x, y: generation * rowSpacing });
+    });
   });
   return positions;
+}
+
+function refreshClassicLongRoutes() {
+  if (!classicGraph) return;
+  const nodes = classicGraph.nodes();
+  if (!nodes.length) return;
+  const rightEdge = Math.max(...nodes.map(node => node.position('x') + node.outerWidth() / 2));
+  classicGraph.edges('[?routeOutside]').forEach((edge, index) => {
+    const source = edge.source(), target = edge.target();
+    const sourcePosition = source.position(), targetPosition = target.position();
+    const direction = targetPosition.y > sourcePosition.y ? 1 : -1;
+    const start = { x: sourcePosition.x, y: sourcePosition.y + direction * source.outerHeight() / 2 };
+    const end = { x: targetPosition.x, y: targetPosition.y - direction * target.outerHeight() / 2 };
+    const deltaX = end.x - start.x, deltaY = end.y - start.y;
+    const length = Math.hypot(deltaX, deltaY);
+    if (!length) return;
+    const outerX = rightEdge + 120 + index * 32;
+    const sourceY = sourcePosition.y + direction * (source.outerHeight() / 2 + 40);
+    const targetY = targetPosition.y - direction * (target.outerHeight() / 2 + 40);
+    const points = [
+      { x: start.x, y: sourceY }, { x: outerX, y: sourceY },
+      { x: outerX, y: targetY }, { x: end.x, y: targetY },
+    ];
+    edge.data({
+      routeSourceEndpoint: direction > 0 ? '0% 50%' : '0% -50%',
+      routeTargetEndpoint: direction > 0 ? '0% -50%' : '0% 50%',
+      routeWeights: points.map(point => ((point.x - start.x) * deltaX + (point.y - start.y) * deltaY) / (length * length)).join(' '),
+      routeDistances: points.map(point => (-(point.x - start.x) * deltaY + (point.y - start.y) * deltaX) / length).join(' '),
+    });
+  });
 }
 
 function renderClassicGraph() {
@@ -1035,10 +1089,53 @@ function renderClassicGraph() {
     classicGraph = cytoscape({ container: $('#classic-graph'), elements: [], style: [...STYLE,
       { selector: 'node[networkKind = "family"]', style: { 'font-size': 14, 'text-max-width': '170px' } },
       { selector: 'edge', style: { 'curve-style': 'straight', label: 'data(type)', 'font-size': 9, color: '#cfd6e4', 'text-background-color': '#141821', 'text-background-opacity': 0.85, 'text-background-padding': 2 } },
-      { selector: 'edge[type = "ist Elternteil von"]', style: { 'curve-style': 'taxi', 'taxi-direction': 'downward', 'taxi-turn': '50%' } },
-      { selector: 'edge[type = "ist Geschwister von"]', style: { 'curve-style': 'unbundled-bezier', 'control-point-distances': -120, 'control-point-weights': 0.5 } },
+      { selector: 'edge[type = "ist Elternteil von"]', style: { 'curve-style': 'taxi', 'taxi-direction': 'auto', 'taxi-turn': 'data(parentTurn)' } },
+      { selector: 'edge[?routeAbove]', style: { 'curve-style': 'segments', 'segment-distances': 'data(siblingDistances)', 'segment-weights': '0 1' } },
+      { selector: 'edge[?routeOutside]', style: { 'curve-style': 'segments', 'edge-distances': 'endpoints', 'source-endpoint': 'data(routeSourceEndpoint)', 'target-endpoint': 'data(routeTargetEndpoint)', 'segment-weights': 'data(routeWeights)', 'segment-distances': 'data(routeDistances)' } },
       { selector: 'node.classic-selected-node', style: { 'border-color': '#ffd54f', 'border-width': 4, 'border-opacity': 1 } },
-    ], minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12, autoungrabify: true });
+    ], minZoom: 0.05, maxZoom: 4, wheelSensitivity: 0.12 });
+    let dragState = null;
+    classicGraph.on('grab', 'node', event => {
+      const node = event.target;
+      const generation = classicState.nodes.get(node.id());
+      const row = classicGraph.nodes().filter(item => classicState.nodes.get(item.id()) === generation)
+        .toArray().sort((left, right) => left.position('x') - right.position('x'));
+      dragState = { snapshot: classicSnapshot(), row, index: row.findIndex(item => item.id() === node.id()), y: node.position('y'), moved: false };
+    });
+    classicGraph.on('drag', 'node', event => {
+      if (!dragState) return;
+      const node = event.target;
+      const row = dragState.row;
+      const x = node.position('x');
+      node.position('y', dragState.y);
+      classicGraph.batch(() => {
+        let boundary = x;
+        for (let index = dragState.index - 1; index >= 0; index--) {
+          const other = row[index];
+          const next = Math.min(other.position('x'), boundary - 280);
+          other.position('x', next);
+          boundary = next;
+        }
+        boundary = x;
+        for (let index = dragState.index + 1; index < row.length; index++) {
+          const other = row[index];
+          const next = Math.max(other.position('x'), boundary + 280);
+          other.position('x', next);
+          boundary = next;
+        }
+      });
+      row.forEach(item => classicState.positions.set(item.id(), item.position('x')));
+      refreshClassicLongRoutes();
+      dragState.moved = true;
+    });
+    classicGraph.on('free', 'node', () => {
+      if (dragState?.moved) {
+        classicHistory.push(dragState.snapshot);
+        classicFuture = [];
+        renderClassicPanel();
+      }
+      dragState = null;
+    });
     classicGraph.on('tap', 'node', event => {
       classicState.selected = event.target.id();
       classicGraph.nodes().removeClass('classic-selected-node');
@@ -1048,10 +1145,54 @@ function renderClassicGraph() {
   }
   classicGraph.elements().remove();
   const positions = classicPositions();
+  positions.forEach((position, id) => classicState.positions.set(id, position.x));
+  const sameGenerationLanes = new Map();
+  const parentTotals = new Map();
+  const parentLanes = new Map();
+  classicState.edges.forEach(data => {
+    const sourceGeneration = classicState.nodes.get(data.source);
+    const targetGeneration = classicState.nodes.get(data.target);
+    if (data.type === 'ist Elternteil von' && sourceGeneration !== targetGeneration) {
+      const generation = Math.min(sourceGeneration, targetGeneration);
+      parentTotals.set(generation, (parentTotals.get(generation) || 0) + 1);
+    }
+  });
+  const edges = [...classicState.edges.values()].map(data => {
+    const sourceGeneration = classicState.nodes.get(data.source);
+    const targetGeneration = classicState.nodes.get(data.target);
+    const edge = { ...data };
+    if (sourceGeneration === targetGeneration) {
+      const sourceX = positions.get(data.source).x;
+      const targetX = positions.get(data.target).x;
+      const between = [...positions.entries()].some(([id, position]) => id !== data.source && id !== data.target
+        && classicState.nodes.get(id) === sourceGeneration && position.x > Math.min(sourceX, targetX) && position.x < Math.max(sourceX, targetX));
+      if (data.type === 'ist Geschwister von' || between || data.type === 'ist Elternteil von') {
+        const lane = sameGenerationLanes.get(sourceGeneration) || 0;
+        sameGenerationLanes.set(sourceGeneration, lane + 1);
+        const distance = (sourceX <= targetX ? -1 : 1) * (90 + lane * 32);
+        edge.routeAbove = true;
+        edge.siblingDistances = `${distance} ${distance}`;
+      }
+    } else if (data.type === 'ist Elternteil von') {
+      const generation = Math.min(sourceGeneration, targetGeneration);
+      const lane = parentLanes.get(generation) || 0;
+      parentLanes.set(generation, lane + 1);
+      edge.parentTurn = `${20 + 60 * (lane + 1) / (parentTotals.get(generation) + 1)}%`;
+      if (Math.abs(sourceGeneration - targetGeneration) > 1) {
+        edge.routeOutside = true;
+        edge.routeSourceEndpoint = '0% 50%';
+        edge.routeTargetEndpoint = '0% -50%';
+        edge.routeWeights = '0 1';
+        edge.routeDistances = '0 0';
+      }
+    }
+    return { group: 'edges', data: edge };
+  });
   classicGraph.add([...classicState.nodes.keys()].map(id => ({
     group: 'nodes', data: { ...cy.getElementById(id).data() }, position: positions.get(id),
     classes: id === classicState.selected ? 'classic-selected-node' : '',
-  })).concat([...classicState.edges.values()].map(data => ({ group: 'edges', data: { ...data } }))));
+  })).concat(edges));
+  refreshClassicLongRoutes();
   searchClassic($('#search').value, false);
   classicGraph.resize();
   if (classicGraph.nodes().length) {
